@@ -459,22 +459,6 @@ impl AudioSourceSettings {
     }
 }
 
-/// Next id above `mark`, which it raises. Only when a hand-edited mark sits at
-/// `u32::MAX` (nothing above it exists) does it fall back to the lowest id not
-/// in `taken`; the row limit guarantees one.
-fn take_source_id(mark: &mut u32, taken: &[u32]) -> u32 {
-    *mark = taken.iter().copied().fold(*mark, u32::max);
-    match mark.checked_add(1) {
-        Some(id) => {
-            *mark = id;
-            id
-        }
-        None => (1..=u32::MAX)
-            .find(|id| !taken.contains(id))
-            .unwrap_or(u32::MAX),
-    }
-}
-
 fn find_duplicate(
     rows: &[AudioSourceSettings],
     kind: AudioSourceType,
@@ -574,9 +558,25 @@ impl Default for AudioSettings {
 impl AudioSettings {
     /// Id for a new source: greater than every id ever used, and it raises
     /// the mark. The caller must add the row (and persist) to keep it.
+    ///
+    /// Only when a hand-edited mark sits at `u32::MAX` (nothing above it
+    /// exists) does it fall back to the lowest unused id; the row limit
+    /// guarantees one.
     pub fn allocate_source_id(&mut self) -> u32 {
-        let taken: Vec<u32> = self.sources.iter().map(|s| s.id).collect();
-        take_source_id(&mut self.last_source_id, &taken)
+        self.last_source_id = self
+            .sources
+            .iter()
+            .map(|s| s.id)
+            .fold(self.last_source_id, u32::max);
+        match self.last_source_id.checked_add(1) {
+            Some(id) => {
+                self.last_source_id = id;
+                id
+            }
+            None => (1..=u32::MAX)
+                .find(|id| self.sources.iter().all(|s| s.id != *id))
+                .unwrap_or(u32::MAX),
+        }
     }
 
     /// Id of an existing row capturing the same audio.
@@ -678,15 +678,12 @@ impl AudioSettings {
         for mut row in rows {
             row.gain_percent = row.gain_percent.min(MAX_AUDIO_GAIN_PERCENT);
             row.noise_gate = row.noise_gate.sanitized();
-            let invalid = row.recording_target().is_none()
+            // Rows with a repeated id stay dropped: keeping one could start
+            // recording audio the user never had active.
+            let invalid = kept.iter().any(|k| k.id == row.id)
+                || row.recording_target().is_none()
                 || find_duplicate(&kept, row.kind, row.target.as_deref()).is_some();
             if !invalid && kept.len() < MAX_AUDIO_SOURCES {
-                // Zero and repeated ids get a fresh one from the mark; the
-                // row itself is valid, so it is kept.
-                if row.id == 0 || kept.iter().any(|k| k.id == row.id) {
-                    let taken: Vec<u32> = kept.iter().map(|k| k.id).collect();
-                    row.id = take_source_id(&mut self.last_source_id, &taken);
-                }
                 kept.push(row);
             }
         }
@@ -2009,9 +2006,7 @@ target = "b"
 "#,
         );
         let ids: Vec<_> = config.audio.sources.iter().map(|s| s.id).collect();
-        // The repeated id 1 (a valid microphone row) gets a fresh id from the
-        // mark (highest id 9, so 10); invalid and duplicate-audio rows go.
-        assert_eq!(ids, [1, 10, 4, 6, 8, 9]);
+        assert_eq!(ids, [1, 4, 6, 7, 8, 9]);
         assert_eq!(config.audio.sources[0].gain_percent, 200);
         let enabled: Vec<_> = config.audio.sources.iter().map(|s| s.enabled).collect();
         assert_eq!(enabled, [true, true, true, true, false, false]);
@@ -2138,77 +2133,77 @@ target = "b"
 
     #[test]
     fn old_file_without_mark_starts_at_highest_id() {
-        let text = "[[audio.sources]]
+        let mut config = load_toml(
+            r#"
+[[audio.sources]]
 id = 7
-kind = \"game\"
-
-                    [[audio.sources]]
+kind = "game"
+[[audio.sources]]
 id = 3
-kind = \"desktop\"
-";
-        let mut config = load_text(text);
+kind = "desktop"
+"#,
+        );
         assert_eq!(config.audio.allocate_source_id(), 8);
-        let config = load_text(
+        let mut config = load_toml(
             "[audio]
 separate_tracks = true
 ",
         );
-        assert!(config.audio.sources.len() <= 2);
-        let mut audio = config.audio;
-        let max = audio.sources.iter().map(|s| s.id).max().unwrap_or(0);
-        assert!(audio.allocate_source_id() > max);
+        let max = config.audio.sources.iter().map(|s| s.id).max().unwrap_or(0);
+        assert!(config.audio.allocate_source_id() > max);
     }
 
     #[test]
     fn file_with_unknown_keys_still_loads() {
         // Older versions ignore the new key the same way.
-        let config = load_text(
+        let config = load_toml(
             "[audio]
 last_source_id = 5
 future_key = 1
 ",
         );
-        assert!(config.audio.sources.len() <= 2);
+        assert_eq!(ids(&config.audio), [1, 2]);
     }
 
     #[test]
-    fn duplicate_and_zero_ids_are_reassigned_from_the_mark() {
-        let text = "[audio]
-last_source_id = 20
-
-                    [[audio.sources]]
+    fn repeated_id_rows_stay_dropped_and_the_mark_covers_them() {
+        // A dropped enabled microphone must not start recording after an
+        // update, and its id (and that of any other dropped row) stays used.
+        let config = load_toml(
+            r#"
+[audio]
+last_source_id = 3
+[[audio.sources]]
 id = 4
-kind = \"game\"
-
-                    [[audio.sources]]
+kind = "game"
+[[audio.sources]]
 id = 4
-kind = \"desktop\"
-
-                    [[audio.sources]]
-id = 0
-kind = \"microphone\"
-";
-        let mut config = load_text(text);
-        assert_eq!(ids(&config.audio), vec![4, 21, 22]);
-        assert_eq!(config.audio.allocate_source_id(), 23);
+kind = "microphone"
+[[audio.sources]]
+id = 12
+kind = "application"
+"#,
+        );
+        assert_eq!(ids(&config.audio), [4]);
+        let mut audio = config.audio;
+        assert_eq!(audio.allocate_source_id(), 13);
     }
 
     #[test]
     fn extreme_mark_never_overflows_or_duplicates() {
-        let text = "[audio]
+        let text = r#"
+[audio]
 last_source_id = 4294967295
-
-                    [[audio.sources]]
+[[audio.sources]]
 id = 4294967295
-kind = \"game\"
-
-                    [[audio.sources]]
+kind = "game"
+[[audio.sources]]
 id = 4294967295
-kind = \"desktop\"
-";
-        let mut config = load_text(text);
+kind = "desktop"
+"#;
+        let mut config = load_toml(text);
         let mut seen = ids(&config.audio);
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen, [u32::MAX]);
         for _ in 0..3 {
             let id = config.audio.allocate_source_id();
             assert!(!seen.contains(&id) && id != 0);
@@ -2224,11 +2219,12 @@ kind = \"desktop\"
         sorted.dedup();
         assert_eq!(sorted.len(), seen.len());
         // Max id row without a mark loads too.
-        let mut config = load_text(
-            "[[audio.sources]]
+        let mut config = load_toml(
+            r#"
+[[audio.sources]]
 id = 4294967295
-kind = \"game\"
-",
+kind = "game"
+"#,
         );
         let id = config.audio.allocate_source_id();
         assert!(id != u32::MAX && id != 0);
