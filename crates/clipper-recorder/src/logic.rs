@@ -462,29 +462,65 @@ impl Recovery {
 /// The encoder must answer submitted video with output within this time.
 pub const ENCODER_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest wait one service step adds to the watchdog. A step that took longer
+/// (the whole process was suspended, the machine slept, or one encoder call
+/// blocked for a long time) says nothing about the encoder beyond this.
+const WATCHDOG_STEP_LIMIT: Duration = Duration::from_secs(1);
+
 /// Detects a hardware encoder that silently stops producing output (without
 /// an error), which would otherwise leave the replay "running" with a buffer
-/// that no longer grows. Event driven: two `Option` updates per service step.
+/// that no longer grows. Event driven: a few updates per service step.
+///
+/// The waiting time is accumulated step by step, each step (including the one
+/// evaluated by [`Self::stalled`]) counting at most [`WATCHDOG_STEP_LIMIT`]:
+/// a stall of the process or a clock shift is not mistaken for a dead
+/// encoder, while an encoder that is really dead is still found after
+/// [`ENCODER_STALL_TIMEOUT`] of service steps, however long each one takes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OutputWatchdog {
-    waiting_since: Option<Instant>,
+    /// Time already waited and the instant of the last step; `None` while no
+    /// output is expected.
+    waiting: Option<(Duration, Instant)>,
 }
 
 impl OutputWatchdog {
     /// Video is due from the encoder (frames were submitted or are waiting).
     pub fn expect_output(&mut self, now: Instant) {
-        self.waiting_since.get_or_insert(now);
+        self.waiting = Some(match self.waiting {
+            None => (Duration::ZERO, now),
+            Some((waited, last)) => (waited + Self::step(last, now), now),
+        });
     }
 
     /// The encoder produced video output.
     pub fn output(&mut self) {
-        self.waiting_since = None;
+        self.waiting = None;
     }
 
     pub fn stalled(&self, now: Instant) -> bool {
-        self.waiting_since
-            .is_some_and(|since| now.duration_since(since) >= ENCODER_STALL_TIMEOUT)
+        self.waiting
+            .is_some_and(|(waited, last)| waited + Self::step(last, now) >= ENCODER_STALL_TIMEOUT)
     }
+
+    fn step(last: Instant, now: Instant) -> Duration {
+        now.saturating_duration_since(last).min(WATCHDOG_STEP_LIMIT)
+    }
+}
+
+/// Audio is mixed this far behind real time (80 ms).
+pub const AUDIO_LAG_TICKS: i64 = 800_000;
+/// Gap between the real-time clock and the end of the video that the repeat
+/// and gap fills may bridge. A larger one is a stall of the whole process.
+pub const MAX_CLOCK_GAP_TICKS: i64 = 10_000_000;
+
+/// Time to skip when the session clock ran ahead of the end of the video by
+/// more than the fill paths may bridge: sleep/resume, a suspended process or
+/// a blocked recorder thread. `now` and `end` are session-relative ticks.
+/// `Some(gap)` is the whole gap; the caller rebases audio and video by exactly
+/// that amount, so nothing is invented for the stalled time.
+pub fn clock_shift(now: i64, end: i64) -> Option<i64> {
+    let gap = now.saturating_sub(end);
+    (gap.saturating_sub(AUDIO_LAG_TICKS) > MAX_CLOCK_GAP_TICKS).then_some(gap)
 }
 
 pub fn replay_tier(tier: BufferTier) -> ReplayTier {
@@ -1307,6 +1343,21 @@ mod tests {
         assert_eq!(recovery.next_due(), Some(t0 + secs(2)));
     }
 
+    #[test]
+    fn clock_shift_only_for_a_gap_beyond_the_fill_window() {
+        assert_eq!(clock_shift(0, 0), None);
+        // A late clock within the audio lag and the 1 s fill window is filled.
+        assert_eq!(clock_shift(10_800_000, 0), None);
+        assert_eq!(clock_shift(50_000_000, 45_000_000), None);
+        // Video ahead of the clock never shifts.
+        assert_eq!(clock_shift(0, 20_000_000), None);
+        assert_eq!(clock_shift(10_800_001, 0), Some(10_800_001));
+        assert_eq!(
+            clock_shift(8 * 3600 * 10_000_000, 5_000_000),
+            Some(8 * 3600 * 10_000_000 - 5_000_000)
+        );
+    }
+
     /// TEST E: an encoder that stops answering is detected after the timeout;
     /// normal latency and a quiet (not yet started) encoder are not.
     #[test]
@@ -1324,10 +1375,53 @@ mod tests {
         }
         let quiet = t0 + secs(20);
         watchdog.output();
-        watchdog.expect_output(quiet);
-        watchdog.expect_output(quiet + secs(4));
+        // One service step per second: the waiting time adds up.
+        for step in 0..=4 {
+            watchdog.expect_output(quiet + secs(step));
+        }
         assert!(!watchdog.stalled(quiet + secs(4)));
         assert!(watchdog.stalled(quiet + ENCODER_STALL_TIMEOUT));
+    }
+
+    /// A stall of the whole process (sleep, suspended process) is one huge
+    /// step: it is not the encoder's fault, but an encoder that is really
+    /// dead afterwards is still detected, and so is one whose every call
+    /// blocks for a long time.
+    #[test]
+    fn watchdog_ignores_a_stalled_process_but_still_finds_a_dead_encoder() {
+        let t0 = Instant::now();
+        let mut watchdog = OutputWatchdog::default();
+        watchdog.expect_output(t0);
+        let resumed = t0 + Duration::from_secs(8 * 3600);
+        watchdog.expect_output(resumed);
+        assert!(!watchdog.stalled(resumed));
+        assert!(!watchdog.stalled(resumed + secs(1)));
+        // The encoder still produces nothing after the resume: the stalled
+        // step counted one second, four more make the timeout.
+        for step in 1..=3 {
+            watchdog.expect_output(resumed + secs(step));
+        }
+        assert!(!watchdog.stalled(resumed + secs(3)));
+        assert!(watchdog.stalled(resumed + secs(4)));
+
+        // Output after the stall: healthy again, however long the stall was.
+        let mut watchdog = OutputWatchdog::default();
+        watchdog.expect_output(t0);
+        watchdog.expect_output(resumed);
+        watchdog.output();
+        watchdog.expect_output(resumed + secs(1));
+        assert!(!watchdog.stalled(resumed + secs(2)));
+
+        // Repeated stalls (each step a long one) still add up to the timeout.
+        let mut watchdog = OutputWatchdog::default();
+        let mut now = t0;
+        for _ in 0..4 {
+            watchdog.expect_output(now);
+            now += Duration::from_secs(3600);
+            assert!(!watchdog.stalled(now - secs(3599)));
+        }
+        watchdog.expect_output(now);
+        assert!(watchdog.stalled(now + secs(1)));
     }
 
     // ------------------------------------------ manual recording publish --
