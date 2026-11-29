@@ -399,13 +399,47 @@ impl PartMode {
     }
 }
 
+/// What the process behind a pid is called, as far as it can be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    Name(String),
+    /// A successfully read process table lacks the pid.
+    NotRunning,
+    /// Neither the table nor the image name could tell.
+    Unknown,
+}
+
+/// The name of the process behind `pid`. Parts are planned from the process
+/// table (`szExeFile`), so that table is the source of truth: the image path
+/// of a running executable that was renamed (updaters do that) differs, and
+/// comparing against it would refuse a valid process for good. Only when the
+/// snapshot itself failed (an empty table; a real one is never empty) the
+/// image name decides. `image` is only called then.
+fn seen_name(
+    pid: u32,
+    table: &[crate::desktop::ProcessEntry],
+    image: impl FnOnce() -> Option<String>,
+) -> Seen {
+    if table.is_empty() {
+        return image().map_or(Seen::Unknown, Seen::Name);
+    }
+    table
+        .iter()
+        .find(|entry| entry.pid == pid)
+        .map_or(Seen::NotRunning, |entry| Seen::Name(entry.exe.clone()))
+}
+
 /// Decides whether the process behind a pid is still the one that was
 /// planned (a pid can be reused by another program once its process has
 /// exited).
 ///
-/// - `expected`: the executable the process had when it was planned;
-/// - `latched`: creation time of the process seen by the first open of this
-///   source; later opens must see the same one;
+/// - `expected`: the executable of a planned part. It is the whole identity:
+///   the same executable under the same pid (it was restarted) is accepted,
+///   and the next poll of the worker corrects the roots and exclusions. Any
+///   creation time is fine then;
+/// - `expected` is `None` for a bare pid target, which is lost for good when
+///   its process exits: `latched` holds the creation time seen by the first
+///   open, later opens must see the same one;
 /// - `actual` / `created`: what the process behind the pid is now (`None`:
 ///   unknown, which never disproves anything).
 fn check_identity(
@@ -414,18 +448,24 @@ fn check_identity(
     actual: Option<&str>,
     created: Option<u64>,
 ) -> Result<(), String> {
-    if let (Some(expected), Some(actual)) = (expected, actual)
-        && !expected.eq_ignore_ascii_case(actual)
-    {
-        return Err(format!("the process is now {actual}, not {expected}"));
-    }
-    if let Some(created) = created {
-        match latched {
-            Some(first) if *first != created => {
-                return Err("the process id was reused by another process".to_owned());
+    match expected {
+        Some(expected) => {
+            if let Some(actual) = actual
+                && !expected.eq_ignore_ascii_case(actual)
+            {
+                return Err(format!("the process is now {actual}, not {expected}"));
             }
-            Some(_) => {}
-            None => *latched = Some(created),
+        }
+        None => {
+            if let Some(created) = created {
+                match latched {
+                    Some(first) if *first != created => {
+                        return Err("the process id was reused by another process".to_owned());
+                    }
+                    Some(_) => {}
+                    None => *latched = Some(created),
+                }
+            }
         }
     }
     Ok(())
@@ -465,9 +505,10 @@ fn creation_time(handle: &OwnedHandle) -> Option<u64> {
 
 /// Process loopback of one fixed process id, INCLUDE or EXCLUDE. The id is
 /// never trusted blindly: before activating, the process behind it is
-/// checked to still be the planned one ([`check_identity`]), through the
-/// handle that stays open until the stream ends, so the id cannot be reused
-/// in between.
+/// checked ([`check_identity`]) through the handle that stays open until the
+/// stream ends, so the id cannot be reused in between. A planned part is held
+/// to its executable (as the process table names it), a bare pid target to
+/// the creation time of the process it first saw.
 struct PidSource {
     pid: u32,
     /// Executable of the planned process (`None`: a bare pid target, only
@@ -481,31 +522,34 @@ struct PidSource {
 
 impl PidSource {
     fn verify(&mut self, exit: Option<&OwnedHandle>) -> Result<(), AudioError> {
-        let by_table = || {
-            process_table()
-                .into_iter()
-                .find(|entry| entry.pid == self.pid)
-                .map(|entry| entry.exe)
+        let unavailable = |reason: String| {
+            AudioError::SourceUnavailable(format!("process {}: {reason}", self.pid))
         };
-        let (actual, created) = match exit {
-            Some(handle) => (image_name(handle).or_else(by_table), creation_time(handle)),
-            // A protected process cannot be opened: the process table is
-            // the best there is (a small window remains).
-            None => (by_table(), None),
+        let actual = match &self.exe {
+            // A planned part: the executable is the identity, read from the
+            // same process table the plan came from. The exit handle is
+            // already open, so the pid cannot be reused while this runs. A
+            // protected process has no handle; the table is all there is
+            // (a small window remains).
+            Some(_) => {
+                let table = process_table();
+                match seen_name(self.pid, &table, || exit.and_then(image_name)) {
+                    Seen::Name(name) => Some(name),
+                    Seen::NotRunning => return Err(unavailable("is not running".to_owned())),
+                    Seen::Unknown => return Err(unavailable("cannot be identified".to_owned())),
+                }
+            }
+            None => None,
         };
-        if self.exe.is_some() && actual.is_none() {
-            return Err(AudioError::SourceUnavailable(format!(
-                "process {} is not running",
-                self.pid
-            )));
-        }
+        // Only a bare pid target holds to the creation time.
+        let created = exit.filter(|_| self.exe.is_none()).and_then(creation_time);
         check_identity(
             self.exe.as_deref(),
             &mut self.created,
             actual.as_deref(),
             created,
         )
-        .map_err(|reason| AudioError::SourceUnavailable(format!("process {}: {reason}", self.pid)))
+        .map_err(unavailable)
     }
 
     fn description(&self) -> String {
@@ -604,22 +648,22 @@ mod tests {
     use super::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-    /// A pid that another program took over is never captured.
+    /// A pid that another program took over is never captured, but the same
+    /// executable under the same pid is the planned one: the next poll
+    /// corrects roots and exclusions.
     #[test]
     fn a_reused_pid_is_refused() {
         let mut latched = None;
-        // Same executable (any case), first sight: accepted and latched.
+        // Same executable (any case): accepted; the creation time is no
+        // identity of a planned part.
         assert!(check_identity(Some("App.exe"), &mut latched, Some("app.EXE"), Some(7)).is_ok());
-        assert_eq!(latched, Some(7));
-        // Same process again.
-        assert!(check_identity(Some("app.exe"), &mut latched, Some("app.exe"), Some(7)).is_ok());
+        assert_eq!(latched, None);
+        // The same executable started again under the same pid.
+        assert!(check_identity(Some("app.exe"), &mut latched, Some("app.exe"), Some(9)).is_ok());
         // Another program under the same pid.
         let error =
             check_identity(Some("app.exe"), &mut latched, Some("other.exe"), Some(7)).unwrap_err();
         assert!(error.contains("other.exe"), "{error}");
-        // The same executable started again under the same pid is another
-        // process: its creation time differs.
-        assert!(check_identity(Some("app.exe"), &mut latched, Some("app.exe"), Some(9)).is_err());
     }
 
     #[test]
@@ -631,6 +675,36 @@ mod tests {
         assert!(check_identity(None, &mut latched, Some("x.exe"), Some(5)).is_ok());
         assert!(check_identity(None, &mut latched, Some("y.exe"), Some(5)).is_ok());
         assert!(check_identity(None, &mut latched, Some("y.exe"), Some(6)).is_err());
+    }
+
+    fn entry(pid: u32, exe: &str) -> crate::desktop::ProcessEntry {
+        crate::desktop::ProcessEntry {
+            pid,
+            parent: 1,
+            exe: exe.into(),
+        }
+    }
+
+    /// Parts are planned from the process table, so the table decides, not
+    /// the image path (a renamed running executable differs).
+    #[test]
+    fn the_table_name_decides_and_the_image_only_backs_up_a_failed_snapshot() {
+        let table = [entry(7, "app.exe"), entry(8, "other.exe")];
+        let image = || Some("app-renamed.exe".to_owned());
+        assert_eq!(seen_name(7, &table, image), Seen::Name("app.exe".into()));
+        // A pid that a successfully read table lacks does not run.
+        assert_eq!(seen_name(9, &table, image), Seen::NotRunning);
+        // The snapshot failed (empty table): the image name decides.
+        assert_eq!(
+            seen_name(7, &[], image),
+            Seen::Name("app-renamed.exe".into())
+        );
+        assert_eq!(seen_name(7, &[], || None), Seen::Unknown);
+        // The image is not even read when the table answers.
+        assert_eq!(
+            seen_name(7, &table, || panic!("image not needed")),
+            Seen::Name("app.exe".into())
+        );
     }
 
     /// Our own process: its image name and creation time are readable and
