@@ -275,6 +275,17 @@ impl Timing {
     };
 }
 
+/// Whether a part is gone or failed.
+fn is_trouble(state: &PartState) -> bool {
+    matches!(state, PartState::Lost(_) | PartState::Failed(_))
+}
+
+/// Whether two states are the same kind (a loss is the same loss whatever
+/// its wording).
+fn same_kind(a: &PartState, b: &PartState) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
 struct Running {
     id: usize,
     kind: PartKind,
@@ -320,12 +331,18 @@ impl PartsWorker {
     pub fn step(&mut self, backend: &mut dyn PartsBackend, now: Instant) {
         let mut states = Vec::new();
         backend.part_states(&mut states);
+        // A part that turns lost or failed may mean its process is gone: do
+        // not wait for the timer to look (for the remainder that is a gap of
+        // desktop audio). Only a CHANGE counts, so a part that stays in
+        // trouble cannot make the worker poll in a loop.
+        let mut trouble = false;
         for (id, state) in states {
             if let Some(part) = self.running.iter_mut().find(|r| r.id == id) {
+                trouble |= is_trouble(&state) && !same_kind(&part.state, &state);
                 part.state = state;
             }
         }
-        if self.next_poll.is_none_or(|due| now >= due) {
+        if trouble || self.next_poll.is_none_or(|due| now >= due) {
             let interval = self.poll(backend);
             self.next_poll = Some(now + interval);
         }
@@ -438,7 +455,19 @@ impl PartsWorker {
                 });
             }
         }
-        if fast { self.timing.fast_poll } else { slow }
+        // A part that captures a whole remainder and is in trouble keeps the
+        // fast pace: the process table can still list an exiting process
+        // for a moment, and the remainder must become the endpoint (or
+        // the exclusion of the next root) as soon as the table agrees.
+        let whole_in_trouble = self
+            .running
+            .iter()
+            .any(|r| !matches!(r.kind, PartKind::Include { .. }) && is_trouble(&r.state));
+        if fast || whole_in_trouble {
+            self.timing.fast_poll
+        } else {
+            slow
+        }
     }
 
     /// Stops every part (signals all first, then joins them).
@@ -1251,5 +1280,102 @@ mod tests {
                 capped: vec![]
             }
         );
+    }
+
+    // ----- reacting to trouble -----
+
+    fn log_has(fake: &Fake, prefix: &str) -> bool {
+        fake.log().iter().any(|l| l.starts_with(prefix))
+    }
+
+    /// The excluded app exits: the EXCLUDE part is lost and the remainder
+    /// has to become the endpoint loopback in the same step, not at the next
+    /// timer poll (desktop audio would be missing for a second).
+    #[test]
+    fn a_lost_exclude_part_is_replaced_in_the_same_step() {
+        let t0 = Instant::now();
+        let mut fake = Fake::new(vec![proc(40, 9, "Discord.exe")]);
+        let mut worker = remainder(&["Discord.exe"], None);
+        worker.step(&mut fake, t0);
+        assert!(matches!(
+            worker.parts()[0].1,
+            PartKind::Exclude { pid: 40, .. }
+        ));
+        fake.pending.push((0, PartState::Streaming));
+        worker.step(&mut fake, t0 + ms(10));
+        // The app exits well before the next timer poll.
+        fake.processes = Some(vec![proc(1, 0, "explorer.exe")]);
+        fake.pending.push((0, lost("process 40 has exited")));
+        worker.step(&mut fake, t0 + ms(20));
+        let log = fake.log();
+        let signal = log.iter().position(|l| l == "signal 0").unwrap();
+        let join = log.iter().position(|l| l.starts_with("join 0")).unwrap();
+        let start = log.iter().position(|l| l.starts_with("start 1")).unwrap();
+        assert!(signal < join && join < start, "{log:?}");
+        assert!(log[start].contains("Endpoint"), "{log:?}");
+    }
+
+    /// The process table can still list an exiting process for a moment:
+    /// the lost part stays, and the table is read again after `fast_poll`
+    /// (not after `slow_poll`).
+    #[test]
+    fn a_lost_whole_part_polls_fast_until_the_table_agrees() {
+        let t0 = Instant::now();
+        let mut fake = Fake::new(vec![proc(40, 9, "Discord.exe")]);
+        let mut worker = remainder(&["Discord.exe"], None);
+        worker.step(&mut fake, t0);
+        fake.pending.push((0, PartState::Streaming));
+        worker.step(&mut fake, t0 + ms(10));
+        let calls = fake.process_calls;
+        // Lost, but the table still lists the target.
+        fake.pending.push((0, lost("process 40 has exited")));
+        worker.step(&mut fake, t0 + ms(20));
+        assert_eq!(fake.process_calls, calls + 1, "polled at once");
+        assert_eq!(pids(&worker), [40], "still listed: nothing switches");
+        worker.step(&mut fake, t0 + ms(20 + 249));
+        assert_eq!(fake.process_calls, calls + 1);
+        // The table has caught up.
+        fake.processes = Some(vec![proc(1, 0, "explorer.exe")]);
+        worker.step(&mut fake, t0 + ms(20 + 250));
+        assert_eq!(fake.process_calls, calls + 2);
+        assert!(log_has(&fake, "join 0"));
+        assert!(fake.log().last().unwrap().contains("Endpoint"));
+    }
+
+    /// No hot loop: the same state again does not poll again, and an
+    /// INCLUDE part that fails for good costs one extra poll, then the slow
+    /// pace.
+    #[test]
+    fn repeated_trouble_does_not_speed_up_polling() {
+        let t0 = Instant::now();
+        let mut fake = Fake::new(vec![proc(40, 9, "Discord.exe")]);
+        let mut worker = remainder(&["Discord.exe"], None);
+        worker.step(&mut fake, t0);
+        fake.pending.push((0, lost("gone")));
+        worker.step(&mut fake, t0 + ms(10));
+        let calls = fake.process_calls;
+        // The same loss again, with another wording, and again.
+        fake.pending.push((0, lost("gone again")));
+        worker.step(&mut fake, t0 + ms(20));
+        fake.pending.push((0, lost("gone again")));
+        worker.step(&mut fake, t0 + ms(30));
+        assert_eq!(fake.process_calls, calls);
+
+        // A composed remainder whose INCLUDE part fails permanently.
+        let mut fake = Fake::new(vec![proc(40, 9, "Discord.exe"), proc(21, 9, "game.exe")]);
+        fake.sessions = Ok(Sessions::Listed(vec![21]));
+        let mut worker = remainder(&["Discord.exe"], Some("dev"));
+        worker.step(&mut fake, t0);
+        fake.pending.push((0, failed("access denied")));
+        worker.step(&mut fake, t0 + ms(10));
+        let calls = fake.process_calls;
+        assert_eq!(calls, 2, "one extra poll for the change");
+        fake.pending.push((0, failed("access denied")));
+        worker.step(&mut fake, t0 + ms(20));
+        worker.step(&mut fake, t0 + ms(500));
+        worker.step(&mut fake, t0 + ms(1009));
+        assert_eq!(fake.process_calls, calls, "slow pace, not fast");
+        worker.step(&mut fake, t0 + ms(1010));
+        assert_eq!(fake.process_calls, calls + 1);
     }
 }
