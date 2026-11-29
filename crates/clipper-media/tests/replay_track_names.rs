@@ -4,7 +4,7 @@
 //! packets only; nothing is captured and no device is touched.
 #![cfg(windows)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clipper_media::{audio, trim};
@@ -109,7 +109,7 @@ fn owner(key: &str, label: &str) -> Option<TrackOwner> {
 /// Names of the audio streams Media Foundation reports, sorted. Its MPEG-4
 /// source lists the streams in reverse `trak` order (also for clips written
 /// before track names were timed), so only the set is compared here.
-fn labels(path: &PathBuf) -> Vec<String> {
+fn labels(path: &Path) -> Vec<String> {
     let mut labels: Vec<String> = audio::discover(path)
         .unwrap()
         .into_iter()

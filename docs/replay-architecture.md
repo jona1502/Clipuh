@@ -26,7 +26,14 @@ renders events.
 * Time base: 100 ns ticks, one monotonic session timeline for all tracks
   (QPC; zero = audio mixer origin, same as manual recordings).
 * Track 0 = H.264 video (AVCC payload, SPS/PPS in `CodecConfig`), tracks 1..
-  = AAC-LC raw access units. Track 1 is the primary mix.
+  = AAC-LC raw access units. Track 1 is the primary mix. The layout is fixed
+  for the session, but which source feeds an audio track changes while it
+  runs: the session records this in a `TrackTimeline` (same ticks), carried by
+  every `ReplaySnapshot`. The exporter resolves each audio track against the
+  exact video interval of the clip (after keyframe alignment): unused tracks
+  (the mix included) are not written, so a clip may have no audio; the others
+  are numbered 1.. in layout order and named after their owners (several
+  owners of one slot joined with " / ").
 * `dts <= pts`, `dts` strictly increasing per track. Audio: `pts == dts`.
 * Packets are encoded data only: no raw frames are ever buffered beyond the
   4-texture encoder input pool.

@@ -55,7 +55,8 @@ pub enum TrackUse {
     Static,
     /// Nobody owned the track in the range: leave it out of the clip.
     Unused,
-    /// Owners in order of first use, joined with " / ".
+    /// Owners in order of first use, joined with " / " (empty when no owner
+    /// has a label).
     Named(String),
 }
 
@@ -155,17 +156,18 @@ impl TrackTimeline {
                 }
             }
         }
+        if keys.is_empty() {
+            return TrackUse::Unused;
+        }
+        // Equal texts once; owners without a visible label add nothing (all of
+        // them without one gives the empty name, the muxer's generic one).
         let mut names: Vec<&str> = Vec::new();
         for label in labels {
-            if !names.contains(&label) {
+            if !label.trim().is_empty() && !names.contains(&label) {
                 names.push(label);
             }
         }
-        if names.is_empty() {
-            TrackUse::Unused
-        } else {
-            TrackUse::Named(names.join(SEPARATOR))
-        }
+        TrackUse::Named(names.join(SEPARATOR))
     }
 
     /// Drops what can no longer affect a range starting at or after
@@ -296,6 +298,19 @@ mod tests {
         let mut timeline = TrackTimeline::new();
         timeline.set(2, 0, owner("a", "Discord / Spotify"));
         assert_eq!(timeline.resolve(2, 0, 10), named("Discord / Spotify"));
+    }
+
+    #[test]
+    fn empty_labels_never_leave_a_dangling_separator() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(2, 0, owner("a", ""));
+        // An owner without a label still owns the track (it is not unused);
+        // the muxer picks a generic name for the empty text.
+        assert_eq!(timeline.resolve(2, 0, 10), named(""));
+        timeline.set(2, 10, owner("b", "B"));
+        timeline.set(2, 20, owner("c", "  "));
+        assert_eq!(timeline.resolve(2, 0, 30), named("B"));
+        assert_eq!(timeline.resolve(2, 20, 30), named(""));
     }
 
     #[test]
