@@ -115,7 +115,24 @@ windows/sessions.rs, `PartsThread` in windows/engine.rs):
   application that exits is never.
 - A part never captures a reused pid: before activating, the process behind
   the id is checked (through a handle that stays open, so the id cannot be
-  reused in between) to still be the planned executable and the same process.
+  reused in between). A planned part is held to its executable, as the
+  process table names it (the table is what the plan came from; the image
+  path of a renamed running executable differs, and only a failed snapshot
+  falls back to it). The same executable under the same pid is accepted: the
+  next poll corrects roots and exclusions. Only a bare pid target holds to
+  the creation time of the process it first saw.
+- When a part turns lost or failed, the worker polls at once instead of
+  waiting for its timer, so a remainder whose excluded app exits becomes the
+  endpoint loopback in the same step. While a whole-remainder part (EXCLUDE
+  or endpoint) is in trouble the poll stays at the fast pace (250 ms),
+  because the process table can still list an exiting process for a moment.
+  Only a change of state triggers this; INCLUDE parts that keep failing stay
+  at the slow pace.
+- Recorder: for a remainder on a selected device a loss only aborts a strict
+  start (and counts in the loss notice) when the engine's failure latch is
+  set. The engine latches device losses only, so a composed remainder whose
+  apps exited, a protected process or a failed session listing just leaves
+  the source `Waiting`.
 
 Why not the alternatives:
 

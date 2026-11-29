@@ -462,11 +462,15 @@ impl TrackRt {
     /// Losing this track is routine and the capture thread recovers by
     /// itself: an application that exits, or the desktop remainder that
     /// follows its applications (the full mix while its excluded application
-    /// is not running). Never fails a session. A remainder on a selected
-    /// device is the exception once that device is gone, like any device
-    /// track.
-    fn loss_is_routine(&self) -> bool {
-        self.process.is_some() || (self.quiet_ok && !self.device_bound)
+    /// is not running, or composed streams that come and go). Never fails a
+    /// session. A remainder on a selected device is the exception once the
+    /// DEVICE is gone, like any device track: `latched` is the engine's
+    /// failure latch of the track, which it sets (before it sends the event)
+    /// only for a lost device, never for an application that is not running
+    /// or a process that cannot be captured. Events do not carry that
+    /// difference, the latch does.
+    fn loss_is_routine(&self, latched: bool) -> bool {
+        self.process.is_some() || (self.quiet_ok && !(self.device_bound && latched))
     }
 }
 
@@ -476,12 +480,17 @@ impl TrackRt {
 /// strict start (a manual recording that has not started yet) when lost or
 /// dead; in a tolerant session (replay, a manual recording that is running)
 /// they turn `Waiting`/`Failed` and render silence.
-fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<Live>, String> {
+fn transition(
+    rt: &TrackRt,
+    tolerant: bool,
+    latched: bool,
+    event: AudioEvent,
+) -> Result<Option<Live>, String> {
     Ok(match event {
         AudioEvent::TrackStarted { .. } => Some(Live::Capturing),
         AudioEvent::SourceLost { reason, .. } => match &rt.process {
             Some(exe) => Some(Live::Waiting(format!("{exe} is not running"))),
-            None if tolerant || rt.loss_is_routine() => Some(Live::Waiting(reason)),
+            None if tolerant || rt.loss_is_routine(latched) => Some(Live::Waiting(reason)),
             None => return Err(format!("Audio source lost: {reason}")),
         },
         AudioEvent::Failed { message, .. } => {
@@ -495,10 +504,17 @@ fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<
     })
 }
 
+/// Whether `track` still has to report that its device started (applications
+/// settle elsewhere). Once it is `Waiting`, `Failed` or `Capturing`, neither
+/// the startup wait nor its deadline concern it.
+fn still_starting(track: &TrackRt) -> bool {
+    track.process.is_none() && track.live == Live::Starting
+}
+
 /// The 5 s startup deadline passed. Device tracks that still have not started
 /// fail a strict start; a tolerant one keeps them `Waiting` for the device.
 fn expire_startup(tracks: &mut [TrackRt], tolerant: bool) -> Result<(), String> {
-    let waiting = |t: &&mut TrackRt| t.process.is_none() && t.live == Live::Starting;
+    let waiting = |t: &&mut TrackRt| still_starting(t);
     if !tolerant && tracks.iter_mut().any(|t| waiting(&t)) {
         return Err("Audio startup timed out; recording was not started.".into());
     }
@@ -672,11 +688,7 @@ impl RecordingAudio {
             changed: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while this
-            .tracks
-            .iter()
-            .any(|t| t.process.is_none() && t.live == Live::Starting)
-        {
+        while this.tracks.iter().any(still_starting) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 expire_startup(&mut this.tracks, tolerant)?;
@@ -724,6 +736,9 @@ impl RecordingAudio {
             | AudioEvent::Overflow { track, .. }
             | AudioEvent::Failed { track, .. } => *track,
         };
+        // The engine latches a device loss before it sends the event, so the
+        // latch tells a lost device from an application that merely exited.
+        let latched = self.capture.track_failed(index);
         // Events of removed tracks (unknown index) are stale: ignored.
         let Some(rt) = self.tracks.iter_mut().find(|t| t.index == index) else {
             return Ok(());
@@ -737,7 +752,7 @@ impl RecordingAudio {
         ) {
             self.mixer.reset_noise_gate(index);
         }
-        if let Some(live) = transition(rt, self.tolerant, event)?
+        if let Some(live) = transition(rt, self.tolerant, latched, event)?
             && rt.live != live
         {
             rt.live = live;
@@ -897,10 +912,10 @@ impl RecordingAudio {
             error,
             // The capture engine latches any source loss per track, even when
             // the bounded event channel dropped the notification.
-            interrupted: self
-                .tracks
-                .iter()
-                .any(|t| !t.loss_is_routine() && self.capture.track_failed(t.index)),
+            interrupted: self.tracks.iter().any(|t| {
+                let latched = self.capture.track_failed(t.index);
+                latched && !t.loss_is_routine(latched)
+            }),
             silent_device: self.missing_device_audio(),
             lost_frames: self.glitched_frames(),
         }
@@ -929,7 +944,8 @@ impl RecordingAudio {
     fn check_latched_failure(&self) -> Result<(), String> {
         if !self.tolerant
             && self.tracks.iter().any(|t| {
-                !t.loss_is_routine() && !t.live_added && self.capture.track_failed(t.index)
+                let latched = self.capture.track_failed(t.index);
+                latched && !t.loss_is_routine(latched) && !t.live_added
             })
         {
             return Err("An audio source failed; recording is incomplete.".into());
@@ -1615,12 +1631,12 @@ mod tests {
         rt.live_added = true;
         for tolerant in [false, true] {
             assert_eq!(
-                transition(&rt, tolerant, failed("activation failed")),
+                transition(&rt, tolerant, false, failed("activation failed")),
                 Ok(Some(Live::Failed("activation failed".into())))
             );
         }
         // Devices of a strict start keep their strict policy.
-        assert!(transition(&track(None, false), false, failed("gone")).is_err());
+        assert!(transition(&track(None, false), false, false, failed("gone")).is_err());
     }
 
     /// TEST M: a stream that exits after starting is reported, not kept
@@ -1629,12 +1645,12 @@ mod tests {
     fn worker_loss_after_start_leaves_capturing() {
         let rt = track(None, false);
         assert_eq!(
-            transition(&rt, true, lost("device removed")),
+            transition(&rt, true, false, lost("device removed")),
             Ok(Some(Live::Waiting("device removed".into())))
         );
         let app = track(Some("Spotify.exe"), false);
         assert_eq!(
-            transition(&app, true, lost("process exited")),
+            transition(&app, true, false, lost("process exited")),
             Ok(Some(Live::Waiting("Spotify.exe is not running".into())))
         );
     }
@@ -1743,15 +1759,15 @@ mod tests {
         for tolerant in [false, true] {
             let rt = track(Some("game.exe"), false);
             assert_eq!(
-                transition(&rt, tolerant, lost("process 5 has exited")),
+                transition(&rt, tolerant, false, lost("process 5 has exited")),
                 Ok(Some(Live::Waiting("game.exe is not running".into())))
             );
             assert_eq!(
-                transition(&rt, tolerant, failed("boom")),
+                transition(&rt, tolerant, false, failed("boom")),
                 Ok(Some(Live::Failed("boom".into())))
             );
             assert_eq!(
-                transition(&rt, tolerant, AudioEvent::TrackStarted { track: 0 }),
+                transition(&rt, tolerant, false, AudioEvent::TrackStarted { track: 0 }),
                 Ok(Some(Live::Capturing))
             );
         }
@@ -1760,16 +1776,16 @@ mod tests {
     #[test]
     fn lost_device_fails_a_strict_start_but_not_a_tolerant_session() {
         let rt = track(None, false);
-        assert!(transition(&rt, false, lost("unplugged")).is_err());
+        assert!(transition(&rt, false, false, lost("unplugged")).is_err());
         assert_eq!(
-            transition(&rt, true, lost("unplugged")),
+            transition(&rt, true, false, lost("unplugged")),
             Ok(Some(Live::Waiting("unplugged".into())))
         );
         // A dead stream fails a strict start, but only marks the source of a
         // tolerant session (replay, running manual recording) as failed.
-        assert!(transition(&rt, false, failed("gone")).is_err());
+        assert!(transition(&rt, false, false, failed("gone")).is_err());
         assert_eq!(
-            transition(&rt, true, failed("gone")),
+            transition(&rt, true, false, failed("gone")),
             Ok(Some(Live::Failed("gone".into())))
         );
     }
@@ -1777,12 +1793,12 @@ mod tests {
     #[test]
     fn desktop_remainder_loss_is_routine() {
         let rt = track(None, true);
-        assert!(rt.loss_is_routine());
+        assert!(rt.loss_is_routine(false));
         assert_eq!(
-            transition(&rt, false, lost("target exited")),
+            transition(&rt, false, false, lost("target exited")),
             Ok(Some(Live::Waiting("target exited".into())))
         );
-        assert!(!track(None, false).loss_is_routine());
+        assert!(!track(None, false).loss_is_routine(false));
     }
 
     fn remainder_plan(device: Option<&str>) -> clipper_audio::routing::StreamPlan {
@@ -1836,37 +1852,47 @@ mod tests {
         assert!(matches!(result, Err(message) if message.contains("unavailable")));
     }
 
-    /// The remainder of a selected device that goes missing is a device
-    /// loss: the strict start ends on it, and the latched failure counts
-    /// against the recording (`loss`, `check_latched_failure`) like for a
-    /// desktop track of its own. A remainder on the default device and an
-    /// application stay routine.
-    #[test]
-    fn a_remainder_on_a_selected_device_is_not_routine_once_the_device_is_lost() {
-        let planned = |stream, content| PlannedTrack {
+    fn planned_track(
+        stream: clipper_audio::routing::StreamPlan,
+        content: TrackContent,
+    ) -> PlannedTrack {
+        PlannedTrack {
             source: 1,
             content,
             stream,
-        };
-        let bound = TrackRt::new(
+        }
+    }
+
+    fn bound_remainder() -> TrackRt {
+        TrackRt::new(
             0,
-            &planned(
+            &planned_track(
                 remainder_plan(Some("dev")),
                 TrackContent::DesktopExcluding("Discord.exe".into()),
             ),
             1.0,
             false,
-        );
+        )
+    }
+
+    /// The remainder of a selected device that goes missing is a device
+    /// loss, which the engine latches: the strict start ends on it, and the
+    /// latch counts against the recording (`loss`, `check_latched_failure`)
+    /// like for a desktop track of its own. A remainder on the default
+    /// device and an application stay routine whatever the latch says.
+    #[test]
+    fn a_remainder_on_a_selected_device_is_not_routine_once_the_device_is_lost() {
+        let bound = bound_remainder();
         assert!(bound.quiet_ok && bound.device_bound);
-        assert!(!bound.loss_is_routine());
-        assert!(transition(&bound, false, lost("device removed")).is_err());
+        assert!(!bound.loss_is_routine(true));
+        assert!(transition(&bound, false, true, lost("device removed")).is_err());
         assert_eq!(
-            transition(&bound, true, lost("device removed")),
+            transition(&bound, true, true, lost("device removed")),
             Ok(Some(Live::Waiting("device removed".into())))
         );
         let unbound = TrackRt::new(
             0,
-            &planned(
+            &planned_track(
                 remainder_plan(None),
                 TrackContent::DesktopExcluding("Discord.exe".into()),
             ),
@@ -1874,11 +1900,13 @@ mod tests {
             false,
         );
         assert!(unbound.quiet_ok && !unbound.device_bound);
-        assert!(unbound.loss_is_routine());
-        assert!(transition(&unbound, false, lost("x")).is_ok());
+        for latched in [false, true] {
+            assert!(unbound.loss_is_routine(latched));
+            assert!(transition(&unbound, false, latched, lost("x")).is_ok());
+        }
         let app = TrackRt::new(
             0,
-            &planned(
+            &planned_track(
                 clipper_audio::routing::StreamPlan::ProcessInclude(ProcessTarget::Executable(
                     "Discord.exe".into(),
                 )),
@@ -1887,7 +1915,44 @@ mod tests {
             1.0,
             false,
         );
-        assert!(app.loss_is_routine());
+        for latched in [false, true] {
+            assert!(app.loss_is_routine(latched));
+        }
+    }
+
+    /// A composed remainder on a selected device is also lost for reasons
+    /// that are not the device: its applications exited between listing and
+    /// activation, a process is protected, the sessions could not be listed.
+    /// The engine does not latch those, so the strict start goes on.
+    #[test]
+    fn a_remainder_loss_without_a_device_loss_does_not_abort_a_strict_start() {
+        let bound = bound_remainder();
+        assert!(bound.loss_is_routine(false));
+        assert_eq!(
+            transition(
+                &bound,
+                false,
+                false,
+                lost("audio sessions could not be listed: boom")
+            ),
+            Ok(Some(Live::Waiting(
+                "audio sessions could not be listed: boom".into()
+            )))
+        );
+        // The startup loop is over for a track that waits: it is no longer
+        // `Starting`, so neither the wait nor the 5 s deadline fail on it.
+        let mut track = bound_remainder();
+        track.live = Live::Starting;
+        assert!(still_starting(&track));
+        track.live = transition(&track, false, false, lost("x"))
+            .unwrap()
+            .unwrap();
+        assert!(!still_starting(&track));
+        let mut tracks = [track];
+        assert_eq!(expire_startup(&mut tracks, false), Ok(()));
+        assert!(matches!(tracks[0].live, Live::Waiting(_)));
+        // The same loss with the latch set ends the strict start.
+        assert!(transition(&bound, false, true, lost("x")).is_err());
     }
 
     #[test]
@@ -1918,7 +1983,7 @@ mod tests {
                 device: "x".into(),
             },
         ] {
-            assert_eq!(transition(&rt, false, event), Ok(None));
+            assert_eq!(transition(&rt, false, false, event), Ok(None));
         }
     }
 
