@@ -435,9 +435,8 @@ impl Worker<'_> {
                     replay.set_duration(duration);
                 }
             }
-            // Gain and noise gate settings are live. Enabling, disabling, adding or removing
-            // sources applies to the next session: the track topology of a
-            // file or replay buffer cannot change while it records.
+            // Gain and noise gate settings are live, and so is everything
+            // about the sources of an instant replay (see `SetAudioSources`).
             RecorderCommand::SetAudioGain {
                 source,
                 gain_percent,
@@ -464,12 +463,13 @@ impl Worker<'_> {
                 }
             }
             RecorderCommand::SetAudioSources(options) => {
-                // Only instant replay applies source changes live; a manual
-                // recording or audio test keeps its sources until it ends.
-                if let Some(replay) = &mut self.replay
-                    && let Some(states) = replay.reconfigure_audio(&options)
-                {
-                    crate::emit(self.endpoint, RecorderEvent::AudioSources(states));
+                // Instant replay applies source changes and the separate-tracks
+                // setting live, also when it started without any source; a
+                // manual recording or audio test keeps its sources and its
+                // track layout until it ends (the file's track list cannot
+                // change while it is written).
+                if let Some(replay) = &mut self.replay {
+                    replay.reconfigure_audio(&options);
                 }
             }
             RecorderCommand::SaveReplay => self.save_replay(),

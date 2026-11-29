@@ -329,6 +329,11 @@ impl TimelineMixer {
         matches!(self.tracks.get(index), Some(Some(_)))
     }
 
+    /// Sources that exist (not removed yet), retired ones included.
+    pub fn source_count(&self) -> usize {
+        self.tracks.iter().flatten().count()
+    }
+
     /// Live inputs of source `index` (diagnostics and tests).
     pub fn input_count(&self, index: usize) -> usize {
         self.track(index).map_or(0, |t| t.inputs.len())
@@ -995,6 +1000,23 @@ mod tests {
         render(&mut mixer, 200_000);
         assert!(!mixer.has_source(0));
         assert!(!mixer.output_in_use(0));
+    }
+
+    #[test]
+    fn source_count_includes_retired_sources_until_they_are_dropped() {
+        let mut mixer = TimelineMixer::with_outputs(0, 1);
+        assert_eq!(mixer.source_count(), 0);
+        mixer.add_source(0, 1.0, None);
+        mixer.add_source(3, 1.0, Some(0));
+        assert_eq!(mixer.source_count(), 2);
+        mixer.push(3, 0, 1, &[0.5; 960]);
+        mixer.retire_source(3);
+        mixer.retire_source(0);
+        assert_eq!(mixer.source_count(), 2);
+        render(&mut mixer, 100_000);
+        assert_eq!(mixer.source_count(), 1, "the tail of 3 is still rendered");
+        render(&mut mixer, 200_000);
+        assert_eq!(mixer.source_count(), 0);
     }
 
     #[test]

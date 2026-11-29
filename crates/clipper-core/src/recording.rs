@@ -14,6 +14,15 @@ pub const AAC_TRACK_BITRATE_BPS: u32 = 192_000;
 /// Compatibility alias for [`AAC_TRACK_BITRATE_BPS`].
 pub const AAC_BITRATE_BPS: u32 = AAC_TRACK_BITRATE_BPS;
 
+/// Audio tracks an instant replay always encodes: the mix plus four reserve
+/// tracks that sources own while separate tracks are on, whatever the sources
+/// are (a source can be added or removed while the replay runs, which a
+/// packet stream cannot follow with a changing track list). A saved clip
+/// contains only the tracks that were used in it, see
+/// [`RecordingAudioOptions::encoded_track_count`]. Matches
+/// `clipper_audio::live::REPLAY_SLOTS + 1` (checked by a recorder test).
+pub const REPLAY_AUDIO_TRACKS: u32 = 5;
+
 /// What kind of surface a [`CaptureSource`] refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceKind {
@@ -260,7 +269,12 @@ pub struct SourceLevel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioSourceStatus {
     Starting,
-    /// Captured into the session; `track` is its isolated track, if any.
+    /// Captured into the session; `track` is the isolated track it owns right
+    /// now, if any, counted from 1 (the first isolated track is 1; the mix is
+    /// not counted). Instant replay reassigns it live (separate tracks off and
+    /// on again, other sources leaving or joining). It is not the number of
+    /// the track in a saved clip: tracks nobody used in the clip are left out
+    /// and the rest renumbered.
     /// `note` explains a limitation of what is captured (e.g. applications a
     /// desktop track cannot contain without duplicating a separated app).
     Capturing {

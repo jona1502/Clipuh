@@ -11,6 +11,8 @@
 #[cfg(test)]
 mod av_sync_tests;
 mod logic;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod track_log;
 #[cfg(windows)]
 mod recording_audio;
 #[cfg(windows)]

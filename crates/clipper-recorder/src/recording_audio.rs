@@ -1,13 +1,20 @@
 //! WASAPI to aligned AAC on the recorder worker. No file I/O on capture threads.
 //!
-//! The encoder's track topology is fixed per session: the [`AudioPlan`]
-//! (sources resolved against the capture source and the Windows version)
-//! decides the encoder's track count before the encoder exists. Capture is
-//! not: enabling, disabling, adding, removing or retargeting sources is
-//! applied to a running session by [`RecordingAudio::reconfigure`] (see
-//! [`clipper_audio::live`]); a source added that way feeds the mix, and gets
-//! an isolated track only if it owned one at session start. Gain and noise
-//! gate changes are live ([`RecordingAudio::set_gain`],
+//! The encoder's track topology is fixed per session. A manual recording's
+//! [`AudioPlan`] (sources resolved against the capture source and the Windows
+//! version) decides the file's track count before the encoder exists: the mix
+//! plus, with separate tracks, one per planned source, and a source added
+//! later feeds the mix only. An instant replay always encodes the mix plus
+//! four reserve tracks ([`REPLAY_AUDIO_LABELS`]), whatever runs: capture is
+//! not fixed, so enabling, disabling, adding, removing or retargeting sources
+//! and switching separate tracks on or off are applied to the running session
+//! by [`RecordingAudio::reconfigure`] (see [`clipper_audio::live`]). Sources
+//! own reserve tracks ("slots") while separate tracks are on; the session
+//! records who owned which track when ([`TrackLog`]) and the exported clip
+//! writes only the tracks that were used during it, named after their owners.
+//! A replay also starts without any source ([`RecordingAudio::start_replay`]):
+//! silence is encoded until the first one is added. Gain and noise gate
+//! changes are live ([`RecordingAudio::set_gain`],
 //! [`RecordingAudio::set_noise_gate`]).
 //!
 //! Devices are handled strictly only where nothing has been recorded yet: a
@@ -42,7 +49,10 @@ use clipper_core::recording::{
 use clipper_encoder::backends::media_foundation::HardwareEncoder;
 use clipper_encoder::backends::packet_encoder::PacketEncoder;
 
+use clipper_replay::{Ticks, TrackTimeline};
+
 use crate::logic::AudioLoss;
+use crate::track_log::{REPLAY_AUDIO_LABELS, TrackLog};
 
 /// Destination of mixed AAC-ready audio: the MP4 sink writer of a manual
 /// recording or the packet encoder feeding the replay buffer.
@@ -79,6 +89,12 @@ const STALL_SETTLE: Duration = Duration::from_secs(1);
 /// worker step lasts up to 30 ms); anything later is the stalled time.
 const STALL_START_SLACK: i64 = 1_000_000;
 
+/// Track labels of an instant replay's encoder: the mix plus the reserve
+/// tracks, whatever the sources are (see [`crate::track_log`]).
+pub fn replay_labels() -> Vec<String> {
+    REPLAY_AUDIO_LABELS.iter().map(|l| (*l).to_owned()).collect()
+}
+
 /// Mixer sources resolved against the session's capture source and the
 /// Windows version.
 pub struct AudioPlan {
@@ -89,6 +105,11 @@ pub struct AudioPlan {
     /// Captured window (`None`: display or audio test), kept so live source
     /// changes resolve `Game` the same way the session start did.
     window: Option<u64>,
+    /// The Windows default devices the plan was resolved against (see
+    /// [`alias_default_devices`]); what a change of the defaults is compared
+    /// with.
+    #[allow(dead_code)] // read by the default-device watcher (see `defaults`)
+    defaults: DefaultDevices,
 }
 
 /// Resolves mixer sources to capture requests. `window` is the HWND of the
@@ -207,11 +228,12 @@ fn alias_default_devices(selection: &mut AudioSelection, defaults: &DefaultDevic
     }
 }
 
-/// Audio tracks a session with `options` is expected to encode on this
-/// Windows version (mix plus isolated tracks), for storage estimates. A
-/// `Game` source is assumed to resolve (a display capture, known only at
-/// start, would skip it). Never exceeds
-/// [`RecordingAudioOptions::encoded_track_count`].
+/// Audio tracks a saved clip or manual recording with `options` is expected
+/// to contain on this Windows version (mix plus isolated tracks), for storage
+/// estimates. A `Game` source is assumed to resolve (a display capture, known
+/// only at start, would skip it). Never exceeds
+/// [`RecordingAudioOptions::encoded_track_count`]. The replay buffer itself
+/// always holds [`clipper_core::recording::REPLAY_AUDIO_TRACKS`] tracks.
 pub fn planned_audio_tracks(options: &RecordingAudioOptions) -> u32 {
     planned_audio_tracks_with(options, capabilities(), &DefaultDevices::default())
 }
@@ -279,26 +301,43 @@ impl AudioPlan {
             skipped,
             separate: options.separate_tracks,
             window,
+            defaults: defaults.clone(),
         }
     }
 
     /// The plan for changed `options` within the running session: same
-    /// captured window and, because the encoder topology cannot change,
-    /// the session's separate-tracks setting.
-    fn replan(&self, options: &RecordingAudioOptions) -> Self {
-        let mut next = Self::build(
+    /// captured window, resolved against `defaults`. Separate tracks follow
+    /// `options` (live in a replay; a manual recording is never replanned).
+    fn replan_with(&self, options: &RecordingAudioOptions, defaults: &DefaultDevices) -> Self {
+        Self::build(
             options,
             self.window,
             executable_of_window,
             capabilities(),
-            &DefaultDevices::query(),
-        );
-        next.separate = self.separate;
-        next
+            defaults,
+        )
     }
 
-    /// Audio tracks of the encoder: the mix plus, when separate tracks are on,
-    /// one isolated track per planned track (never silently downgraded).
+    /// The options this plan currently stands for: what a replan, a restart
+    /// or a change of the Windows default devices starts from (gain and gate
+    /// changes included).
+    pub fn options(&self) -> RecordingAudioOptions {
+        RecordingAudioOptions {
+            sources: self.sources.clone(),
+            separate_tracks: self.separate,
+        }
+    }
+
+    /// The Windows default devices this plan was resolved against.
+    #[allow(dead_code)] // for the default-device watcher: replan when they differ
+    pub fn defaults(&self) -> &DefaultDevices {
+        &self.defaults
+    }
+
+    /// Audio tracks of a manual recording's encoder: the mix plus, when
+    /// separate tracks are on, one isolated track per planned track (never
+    /// silently downgraded). A replay always encodes
+    /// [`REPLAY_AUDIO_LABELS`] instead.
     pub fn encoder_tracks(&self) -> usize {
         match self.routing.tracks.len() {
             0 => 0,
@@ -306,7 +345,8 @@ impl AudioPlan {
         }
     }
 
-    /// Track labels of the encoder: "Mix", then each isolated track.
+    /// Track labels of a manual recording's encoder: "Mix", then each
+    /// isolated track.
     pub fn labels(&self) -> Vec<String> {
         if self.routing.tracks.is_empty() {
             return Vec::new();
@@ -340,8 +380,15 @@ impl AudioPlan {
                     Some(track) => match &track.live {
                         Live::Starting => AudioSourceStatus::Starting,
                         Live::Capturing => {
+                            // The slot the source owns right now, counted from
+                            // 1 among the isolated tracks. Not the number of the
+                            // track in a saved clip: tracks nobody used are left
+                            // out of a clip and the rest renumbered.
                             let output = live.output_of(source.id).map(|o| o + 1);
-                            let note = if self.separate && output.is_none() {
+                            let note = if self.separate
+                                && output.is_none()
+                                && live.has_fixed_outputs()
+                            {
                                 Some(
                                     "Recorded in the mix; its own track starts with the next session."
                                         .to_owned(),
@@ -379,20 +426,6 @@ impl AudioPlan {
     /// States of a session that captures no audio (every source skipped).
     pub fn idle_states(&self) -> Vec<AudioSourceState> {
         self.states(&[], &LiveRouting::default(), &[])
-    }
-
-    /// States of a session that was started without audio and cannot gain
-    /// audio tracks while it runs: every enabled source waits for a restart.
-    pub fn restart_states(&self) -> Vec<AudioSourceState> {
-        self.sources
-            .iter()
-            .map(|source| AudioSourceState {
-                source: source.id,
-                status: AudioSourceStatus::Skipped(
-                    "This session started without audio; restart it to record audio.".to_owned(),
-                ),
-            })
-            .collect()
     }
 }
 
@@ -594,8 +627,11 @@ pub struct RecordingAudio {
     mixer: TimelineMixer,
     plan: AudioPlan,
     tracks: Vec<TrackRt>,
-    /// Running tracks and the session's fixed isolated outputs.
+    /// Running tracks and what feeds the isolated outputs (fixed for a manual
+    /// recording, slots for a replay).
     live: LiveRouting,
+    /// Who owned each audio track when (replay only).
+    owners: Option<TrackLog>,
     /// Sources a live change could not start: `(source id, reason)`.
     rejected: Vec<(u32, String)>,
     last_note_check: Instant,
@@ -619,7 +655,9 @@ pub struct RecordingAudio {
 }
 
 impl RecordingAudio {
-    /// Starts capturing `plan`; `Ok(None)` when nothing is capturable.
+    /// Starts capturing `plan`; `Ok(None)` when nothing is capturable. This
+    /// is the start of a manual recording or audio test (fixed outputs); an
+    /// instant replay uses [`Self::start_replay`].
     ///
     /// Startup policy: a strict start (`tolerant == false`: manual recording,
     /// audio test) requires every selected device to exist and the device
@@ -645,13 +683,35 @@ impl RecordingAudio {
         if plan.routing.tracks.is_empty() {
             return Ok(None);
         }
+        Self::start_inner(plan, wake, tolerant, false).map(Some)
+    }
+
+    /// Starts the audio of an instant replay: tolerant like [`Self::start`],
+    /// but never `None`. A plan without capturable sources gives a session
+    /// that captures nothing and renders silence into the mix and the four
+    /// reserve tracks until [`Self::reconfigure`] adds a source. Sources own
+    /// reserve slots while separate tracks are on.
+    pub fn start_replay(plan: AudioPlan, wake: SyncSender<()>) -> Result<Self, String> {
+        Self::start_inner(plan, wake, true, true)
+    }
+
+    fn start_inner(
+        plan: AudioPlan,
+        wake: SyncSender<()>,
+        tolerant: bool,
+        replay: bool,
+    ) -> Result<Self, String> {
         if !tolerant {
             for planned in &plan.routing.tracks {
                 check_device(planned)?;
             }
         }
-        let capture = AudioCapture::start_plan(&plan.routing, AudioConfig::default(), Some(wake))
-            .map_err(|e| e.to_string())?;
+        let capture = if plan.routing.tracks.is_empty() {
+            AudioCapture::start_empty(AudioConfig::default(), Some(wake))
+        } else {
+            AudioCapture::start_plan(&plan.routing, AudioConfig::default(), Some(wake))
+                .map_err(|e| e.to_string())?
+        };
         // The engine starts the plan's tracks in order.
         let started: Vec<LiveTrack> = capture
             .tracks()
@@ -669,13 +729,18 @@ impl RecordingAudio {
                 TrackRt::new(t.index, &t.planned, gain, false)
             })
             .collect();
-        let live = LiveRouting::new(started, plan.separate);
+        let live = if replay {
+            LiveRouting::replay(started, plan.separate)
+        } else {
+            LiveRouting::new(started, plan.separate)
+        };
         let mut this = Self {
             capture,
             mixer: TimelineMixer::new(0, Vec::new(), false),
             plan,
             tracks,
             live,
+            owners: None,
             rejected: Vec::new(),
             last_note_check: Instant::now(),
             origin: 0,
@@ -720,10 +785,17 @@ impl RecordingAudio {
                 this.mixer.reset_noise_gate(track.index);
             }
         }
+        if replay {
+            // Every track is set at session time 0, so no track ever keeps
+            // its layout label: unused ones are left out of every clip.
+            let initial = this.live.take_changes();
+            let mix = !this.plan.routing.tracks.is_empty();
+            this.owners = Some(TrackLog::new(mix, &initial));
+        }
         this.initial_dropped = this.capture.dropped_frames();
         this.seen_dropped = this.initial_dropped;
         this.changed = false;
-        Ok(Some(this))
+        Ok(this)
     }
 
     /// Updates track state from one capture event. `Err` only for failures
@@ -773,14 +845,22 @@ impl RecordingAudio {
         self.plan.states(&self.tracks, &self.live, &self.rejected)
     }
 
-    /// Applies changed audio sources to the running session without touching
-    /// video, the encoder or the replay buffer (see [`clipper_audio::live`]).
-    /// Sources that cannot start are reported `Failed`, never as capturing.
+    /// Applies changed audio sources and the separate-tracks setting to the
+    /// running session without touching video, the encoder or the replay
+    /// buffer (see [`clipper_audio::live`]). Sources that cannot start are
+    /// reported `Failed`, never as capturing. Enumerates the Windows default
+    /// devices; [`Self::reconfigure_with`] takes them from the caller.
     pub fn reconfigure(&mut self, options: &RecordingAudioOptions) {
-        let next = self.plan.replan(options);
+        self.reconfigure_with(options, &DefaultDevices::query());
+    }
+
+    /// [`Self::reconfigure`] against the given default devices.
+    pub fn reconfigure_with(&mut self, options: &RecordingAudioOptions, defaults: &DefaultDevices) {
+        let next = self.plan.replan_with(options, defaults);
         let gain_of = |source: u32| f32::from(next.gain_percent(source)) / 100.0;
-        let change = self.live.apply(
+        let change = self.live.update(
             &next.routing,
+            next.separate,
             &mut self.capture,
             &mut self.mixer,
             gain_of,
@@ -820,6 +900,46 @@ impl RecordingAudio {
         self.rejected = change.failed;
         self.plan = next;
         self.changed = true;
+        self.settle();
+    }
+
+    /// Reports to the timeline what the routing noticed: slots that were
+    /// released or taken (see [`LiveRouting::settle`]) and whether the mix is
+    /// used. Call after every change and rendering step.
+    fn settle(&mut self) {
+        self.live.settle(&mut self.mixer);
+        let changes = self.live.take_changes();
+        if let Some(owners) = &mut self.owners {
+            owners.apply(&changes);
+            owners.sync_mix(
+                !self.plan.routing.tracks.is_empty(),
+                self.mixer.source_count() == 0,
+                self.mixer.position_ticks(),
+            );
+        }
+    }
+
+    /// Who owned each audio track when, for the snapshots of a replay (`None`
+    /// outside a replay). A cheap shared clone.
+    pub fn timeline(&self) -> Option<TrackTimeline> {
+        self.owners.as_ref().map(TrackLog::timeline)
+    }
+
+    /// The options the running session currently stands for (sources with
+    /// their current gain and gate, separate tracks) and the default devices
+    /// it was last planned against. A replan after a change of the defaults
+    /// starts from these, or from the worker's stored replay options.
+    #[allow(dead_code)] // for the default-device watcher
+    pub fn current(&self) -> (RecordingAudioOptions, &DefaultDevices) {
+        (self.plan.options(), self.plan.defaults())
+    }
+
+    /// Drops timeline entries older than `before` (session time of the
+    /// oldest buffered footage).
+    pub fn prune(&mut self, before: Ticks) {
+        if let Some(owners) = &mut self.owners {
+            owners.prune(before);
+        }
     }
 
     /// The states, once, after they changed since the last call.
@@ -848,6 +968,9 @@ impl RecordingAudio {
     /// when this session does not capture the source.
     pub fn set_gain(&mut self, source: u32, gain_percent: u16) -> bool {
         let gain = f32::from(gain_percent.min(MAX_AUDIO_GAIN_PERCENT)) / 100.0;
+        if let Some(entry) = self.plan.sources.iter_mut().find(|s| s.id == source) {
+            entry.gain_percent = gain_percent.min(MAX_AUDIO_GAIN_PERCENT);
+        }
         let mut found = false;
         for track in &mut self.tracks {
             if track.source == source {
@@ -860,6 +983,9 @@ impl RecordingAudio {
     }
 
     pub fn set_noise_gate(&mut self, source: u32, settings: NoiseGateSettings) {
+        if let Some(entry) = self.plan.sources.iter_mut().find(|s| s.id == source) {
+            entry.noise_gate = settings;
+        }
         for track in &self.tracks {
             if track.source == source {
                 self.mixer.set_noise_gate(track.index, settings);
@@ -1084,6 +1210,7 @@ impl RecordingAudio {
         self.mixer.render_until(end, |track, time, samples| {
             encoder.submit_audio(track, samples, time)
         })?;
+        self.settle();
         if finish && !self.tolerant && self.missing_device_audio() {
             return Err(
                 "An enabled audio source delivered no samples; clip is not reported as successful."
@@ -2104,5 +2231,412 @@ mod tests {
         let plan = AudioPlan::for_session(&sources, None);
         let result = RecordingAudio::start(plan, wake, false);
         assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    }
+
+    // ---- instant replay: live slots, the live toggle, a start without sources --
+
+    /// Streams (0 = mix, 1.. = isolated) a sink received.
+    #[derive(Default)]
+    struct Streams(std::collections::BTreeSet<usize>);
+
+    impl AudioSink for Streams {
+        fn submit_audio(&mut self, track: usize, _: &[f32], _: i64) -> Result<(), String> {
+            self.0.insert(track);
+            Ok(())
+        }
+    }
+
+    /// A microphone on an endpoint that does not exist: a tolerant session
+    /// keeps its track (waiting for the device), which can never capture
+    /// anything.
+    fn ghost_mic(id: u32) -> RecordingAudioSource {
+        source(
+            id,
+            AudioSourceTarget::Microphone(Some(format!("clipper-nonexistent-test-endpoint-{id}"))),
+        )
+    }
+
+    /// An application that does not run: an INCLUDE track that waits for it.
+    fn ghost_app(id: u32, exe: &str) -> RecordingAudioSource {
+        source(id, AudioSourceTarget::Application(exe.into()))
+    }
+
+    fn replay_options(sources: Vec<RecordingAudioSource>, separate: bool) -> RecordingAudioOptions {
+        RecordingAudioOptions {
+            sources,
+            separate_tracks: separate,
+        }
+    }
+
+    fn start_replay(options: &RecordingAudioOptions) -> RecordingAudio {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let plan = AudioPlan::for_session(options, None);
+        RecordingAudio::start_replay(plan, wake).expect("a replay audio session starts")
+    }
+
+    fn slots_of(audio: &RecordingAudio, ids: &[u32]) -> Vec<Option<usize>> {
+        ids.iter().map(|id| audio.live.output_of(*id)).collect()
+    }
+
+    fn track_use(
+        audio: &RecordingAudio,
+        track: u8,
+        from: i64,
+        to: i64,
+    ) -> clipper_replay::TrackUse {
+        audio
+            .timeline()
+            .expect("a replay session has a timeline")
+            .resolve(track, from, to)
+    }
+
+    fn named(name: &str) -> clipper_replay::TrackUse {
+        clipper_replay::TrackUse::Named(name.to_owned())
+    }
+
+    const SECOND: i64 = 10_000_000;
+
+    /// Renders the session's audio up to session time `to` the way the pump
+    /// does (the mixer renders at most one second per call), without a real
+    /// clock and without finishing the capture.
+    fn render_to(audio: &mut RecordingAudio, to: i64) {
+        let mut sink = Streams::default();
+        while audio.mixer.position_ticks() < to {
+            let next = (audio.mixer.position_ticks() + SECOND / 2).min(to);
+            audio
+                .mixer
+                .render_until(audio.origin + next, |track, time, samples| {
+                    sink.submit_audio(track, samples, time)
+                })
+                .unwrap();
+            audio.settle();
+        }
+    }
+
+    /// A replay with nothing to capture still has an audio session: no
+    /// thread, the mix and four reserve tracks rendered as silence, no audio
+    /// track in any clip. Manual recordings and the audio test keep refusing.
+    #[test]
+    fn a_replay_without_sources_has_a_silent_session_and_no_audio_track() {
+        let none = replay_options(Vec::new(), true);
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        assert!(
+            RecordingAudio::start(AudioPlan::for_session(&none, None), wake, true)
+                .unwrap()
+                .is_none(),
+            "the manual start API is unchanged"
+        );
+        let mut audio = start_replay(&none);
+        assert!(audio.states().is_empty());
+        assert!(audio.tracks.is_empty());
+        let mut streams = Streams::default();
+        audio.start_at(audio.origin());
+        audio.pump(&mut streams, true, SECOND).unwrap();
+        assert_eq!(streams.0.len(), 5, "the mix and four reserve tracks");
+        assert_eq!(audio.glitched_frames(), 0);
+        for track in 1..=5 {
+            assert_eq!(
+                track_use(&audio, track, 0, 30 * SECOND),
+                clipper_replay::TrackUse::Unused,
+                "track {track}"
+            );
+        }
+        // A long time without a source: the timeline stays bounded.
+        audio.prune(1_000 * SECOND);
+        assert_eq!(
+            track_use(&audio, 1, 1_000 * SECOND, 1_001 * SECOND),
+            clipper_replay::TrackUse::Unused
+        );
+    }
+
+    #[test]
+    fn a_manual_recording_keeps_its_fixed_layout() {
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let plan = AudioPlan::for_session(&sources, None);
+        // The file layout: the mix plus one track per planned source.
+        assert_eq!(plan.encoder_tracks(), 2);
+        assert_eq!(plan.labels(), ["Mix", "Microphone"]);
+        let mut audio = RecordingAudio::start(plan, wake, true).unwrap().unwrap();
+        assert!(audio.live.has_fixed_outputs());
+        assert_eq!(audio.live.outputs(), 1);
+        assert_eq!(audio.live.output_of(1), Some(0));
+        assert!(audio.timeline().is_none(), "no timeline outside a replay");
+        let mut streams = Streams::default();
+        audio.pump(&mut streams, true, SECOND).unwrap();
+        assert_eq!(streams.0.iter().copied().collect::<Vec<_>>(), [0, 1]);
+        // Without separate tracks: just the mix.
+        let mut mix_only = options(sources.sources.clone());
+        mix_only.separate_tracks = false;
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let plan = AudioPlan::for_session(&mix_only, None);
+        assert_eq!(
+            (plan.encoder_tracks(), plan.labels()),
+            (1, vec!["Mix".to_owned()])
+        );
+        let mut audio = RecordingAudio::start(plan, wake, true).unwrap().unwrap();
+        let mut streams = Streams::default();
+        audio.pump(&mut streams, true, SECOND).unwrap();
+        assert_eq!(streams.0.iter().copied().collect::<Vec<_>>(), [0]);
+    }
+
+    /// Start empty; add A; add B; remove A; add C; toggle separate tracks off
+    /// and on: slots, timeline and capture stay correct, nothing restarts.
+    #[test]
+    fn a_replay_follows_live_changes_without_restarting_capture() {
+        let defaults = DefaultDevices::default();
+        let mut audio = start_replay(&replay_options(Vec::new(), true));
+        audio.start_at(audio.origin());
+        let mut now = 0;
+        let mut step = |audio: &mut RecordingAudio, seconds: i64| {
+            now += seconds * SECOND;
+            render_to(audio, now);
+        };
+        step(&mut audio, 5);
+        let a = ghost_mic(1);
+        let b = ghost_app(2, "clipper-nonexistent-b.exe");
+        let c = ghost_mic(3);
+        audio.reconfigure_with(&replay_options(vec![a.clone()], true), &defaults);
+        step(&mut audio, 5);
+        let a_index = audio.tracks[0].index;
+        assert_eq!(slots_of(&audio, &[1]), [Some(0)]);
+        audio.reconfigure_with(&replay_options(vec![a.clone(), b.clone()], true), &defaults);
+        step(&mut audio, 5);
+        assert_eq!(slots_of(&audio, &[1, 2]), [Some(0), Some(1)]);
+        assert_eq!(audio.tracks[0].index, a_index, "A was never restarted");
+        audio.reconfigure_with(&replay_options(vec![b.clone()], true), &defaults);
+        step(&mut audio, 5);
+        assert_eq!(slots_of(&audio, &[1, 2]), [None, Some(1)]);
+        audio.reconfigure_with(&replay_options(vec![b.clone(), c.clone()], true), &defaults);
+        step(&mut audio, 5);
+        // C takes a never used slot before the released one of A.
+        assert_eq!(slots_of(&audio, &[2, 3]), [Some(1), Some(2)]);
+        let b_index = audio.tracks[0].index;
+        // Separate tracks off: no slot, the capture keeps running.
+        audio.reconfigure_with(&replay_options(vec![b.clone(), c.clone()], false), &defaults);
+        step(&mut audio, 5);
+        assert_eq!(slots_of(&audio, &[2, 3]), [None, None]);
+        assert_eq!(audio.tracks[0].index, b_index);
+        audio.reconfigure_with(&replay_options(vec![b.clone(), c.clone()], true), &defaults);
+        step(&mut audio, 5);
+        assert_eq!(slots_of(&audio, &[2, 3]), [Some(1), Some(2)]);
+        assert_eq!(audio.tracks[0].index, b_index);
+
+        // The timeline (layout track numbers: 1 = mix, slot n = n + 2): nothing
+        // for 5 s, then the mix and A in track 2, B joins track 3 at 10 s, A
+        // leaves at 15 s, C takes the never used track 4 at 20 s, separate
+        // tracks are off from 25 s to 30 s.
+        let used = |t, from, to| track_use(&audio, t, from * SECOND, to * SECOND);
+        assert_eq!(used(1, 0, 4), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(1, 7, 9), named("Mix"));
+        assert_eq!(used(2, 7, 9), named("Microphone"));
+        assert_eq!(used(2, 0, 4), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(3, 12, 14), named("clipper-nonexistent-b.exe"));
+        assert_eq!(used(2, 17, 19), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(4, 17, 19), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(4, 22, 24), named("Microphone"));
+        assert_eq!(used(3, 26, 29), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(4, 26, 29), clipper_replay::TrackUse::Unused);
+        assert_eq!(used(1, 26, 29), named("Mix"));
+        assert_eq!(used(3, 32, 34), named("clipper-nonexistent-b.exe"));
+        assert_eq!(used(4, 32, 34), named("Microphone"));
+        // A clip over the whole session names a track after every owner.
+        assert_eq!(used(2, 0, 35), named("Microphone"));
+    }
+
+    /// The status shows the slot a source owns now (1-based among the
+    /// isolated tracks) and follows the toggle; gains and gates survive every
+    /// change.
+    #[test]
+    fn replay_states_gains_and_gates_follow_each_change() {
+        let defaults = DefaultDevices::default();
+        let mut quiet = ghost_mic(1);
+        quiet.gain_percent = 60;
+        let mut audio = start_replay(&replay_options(vec![quiet], true));
+        for track in &mut audio.tracks {
+            track.live = Live::Capturing;
+        }
+        let status = |audio: &RecordingAudio| audio.states()[0].status.clone();
+        assert_eq!(
+            status(&audio),
+            AudioSourceStatus::Capturing {
+                track: Some(1),
+                note: None
+            },
+            "the first slot is isolated track 1"
+        );
+        assert!(audio.set_gain(1, 150));
+        assert_eq!(audio.tracks[0].gain, 1.5);
+        let gate = NoiseGateSettings {
+            enabled: true,
+            ..NoiseGateSettings::default()
+        };
+        audio.set_noise_gate(1, gate);
+        assert_eq!(audio.plan.sources[0].gain_percent, 150, "the current options");
+        assert_eq!(audio.plan.sources[0].noise_gate, gate);
+        // The toggle alone: the track number disappears and returns.
+        let mut options = audio.plan.options();
+        options.separate_tracks = false;
+        let first = audio.tracks[0].index;
+        audio.reconfigure_with(&options, &defaults);
+        assert_eq!(audio.tracks[0].index, first, "no restart");
+        assert_eq!(
+            status(&audio),
+            AudioSourceStatus::Capturing {
+                track: None,
+                note: None
+            }
+        );
+        assert_eq!(audio.tracks[0].gain, 1.5, "gain survives the toggle");
+        options.separate_tracks = true;
+        audio.reconfigure_with(&options, &defaults);
+        assert_eq!(
+            status(&audio),
+            AudioSourceStatus::Capturing {
+                track: Some(1),
+                note: None
+            }
+        );
+        // A retarget (another application, same source id) restarts the
+        // track in the same slot and keeps the gain.
+        let mut app_source = ghost_app(1, "clipper-nonexistent-one.exe");
+        app_source.gain_percent = 150;
+        app_source.noise_gate = gate;
+        options.sources = vec![app_source];
+        audio.reconfigure_with(&options, &defaults);
+        assert_ne!(audio.tracks[0].index, first, "retargeting restarts the track");
+        assert_eq!(audio.live.output_of(1), Some(0), "in the same slot");
+        assert_eq!(audio.tracks[0].gain, 1.5);
+    }
+
+    /// The mix follows the planned sources: used from the first one on,
+    /// unused again once the last one is removed and its tail is rendered.
+    #[test]
+    fn the_mix_follows_the_planned_sources() {
+        let defaults = DefaultDevices::default();
+        let mut audio = start_replay(&replay_options(Vec::new(), true));
+        audio.start_at(audio.origin());
+        render_to(&mut audio, 5 * SECOND);
+        audio.reconfigure_with(&replay_options(vec![ghost_mic(2)], true), &defaults);
+        render_to(&mut audio, 10 * SECOND);
+        audio.reconfigure_with(&replay_options(Vec::new(), true), &defaults);
+        render_to(&mut audio, 15 * SECOND);
+        render_to(&mut audio, 20 * SECOND);
+        assert_eq!(
+            track_use(&audio, 1, 11 * SECOND, 14 * SECOND),
+            clipper_replay::TrackUse::Unused
+        );
+        assert_eq!(track_use(&audio, 1, 6 * SECOND, 9 * SECOND), named("Mix"));
+        assert_eq!(
+            track_use(&audio, 1, SECOND, 4 * SECOND),
+            clipper_replay::TrackUse::Unused
+        );
+        assert!(audio.states().is_empty());
+    }
+
+    /// An automatic restart builds its start state from the stored options,
+    /// including the toggle: no slot is owned with separate tracks off.
+    #[test]
+    fn a_restart_from_stored_options_builds_the_right_start_state() {
+        let sources = vec![ghost_mic(1), ghost_mic(2)];
+        for (separate, expected) in [(true, vec![Some(0), Some(1)]), (false, vec![None, None])] {
+            let audio = start_replay(&replay_options(sources.clone(), separate));
+            assert_eq!(slots_of(&audio, &[1, 2]), expected, "separate {separate}");
+            assert_eq!(audio.live.separate(), separate);
+            assert_eq!(
+                track_use(&audio, 1, 0, SECOND),
+                named("Mix"),
+                "the mix is used by any planned source"
+            );
+            assert_eq!(
+                track_use(&audio, 2, 0, SECOND),
+                if separate {
+                    named("Microphone")
+                } else {
+                    clipper_replay::TrackUse::Unused
+                }
+            );
+        }
+    }
+
+    /// The layout constants of the recorder and the audio crate agree.
+    #[test]
+    fn replay_layout_constants_agree() {
+        assert_eq!(
+            clipper_core::recording::REPLAY_AUDIO_TRACKS as usize,
+            crate::track_log::REPLAY_AUDIO_TRACKS
+        );
+        assert_eq!(
+            crate::track_log::REPLAY_AUDIO_LABELS.len(),
+            crate::track_log::REPLAY_AUDIO_TRACKS
+        );
+    }
+
+    /// Ownership times are session time: a skipped stall (`rebase`) moves the
+    /// clock origins but not the output position, so a source added after it
+    /// is owned from the position the encoder's audio is at, not from a
+    /// shifted time; a start of the video timeline later than the session
+    /// start (`start_at`) does not move a change made before it.
+    #[test]
+    fn ownership_times_stay_session_time_across_a_stall_and_a_late_video_start() {
+        let defaults = DefaultDevices::default();
+        // A source added before the video starts (mixer position 0).
+        let mut audio = start_replay(&replay_options(Vec::new(), true));
+        audio.reconfigure_with(&replay_options(vec![ghost_mic(1)], true), &defaults);
+        audio.start_at(audio.origin() + 4 * SECOND);
+        assert_eq!(audio.mixer.position_ticks(), 4 * SECOND);
+        render_to(&mut audio, 10 * SECOND);
+        assert_eq!(
+            track_use(&audio, 2, 4 * SECOND, 10 * SECOND),
+            named("Microphone"),
+            "a change before the video started owns the clip from its first sample"
+        );
+        assert_eq!(track_use(&audio, 1, 4 * SECOND, 10 * SECOND), named("Mix"));
+        // A stall of an hour is skipped; the next source starts at the
+        // output position, in session time.
+        let hour = 3600 * SECOND;
+        let mut sink = Streams::default();
+        audio.rebase(&mut sink, 10 * SECOND, hour).unwrap();
+        let position = audio.mixer.position_ticks();
+        assert!(position < 11 * SECOND, "contiguous: {position}");
+        audio.reconfigure_with(
+            &replay_options(vec![ghost_mic(1), ghost_app(2, "clipper-nonexistent-b.exe")], true),
+            &defaults,
+        );
+        render_to(&mut audio, position + 5 * SECOND);
+        assert_eq!(
+            track_use(&audio, 3, 0, position - SECOND / 10),
+            clipper_replay::TrackUse::Unused
+        );
+        assert_eq!(
+            track_use(&audio, 3, position + SECOND, position + 4 * SECOND),
+            named("clipper-nonexistent-b.exe")
+        );
+        assert!(audio.timeline().unwrap().entry_count(3) <= 2);
+        assert_eq!(audio.glitched_frames(), 0);
+    }
+
+    /// A long time without any source: stalls are skipped like with sources,
+    /// the audio stays contiguous, and nothing in the session counts as lost
+    /// audio.
+    #[test]
+    fn a_replay_without_sources_skips_a_stall_like_any_other() {
+        let mut audio = start_replay(&replay_options(Vec::new(), true));
+        audio.start_at(audio.origin());
+        let mut sink = Recorded::default();
+        let origin = audio.origin();
+        audio.pump(&mut sink, false, 5_000_000).unwrap();
+        let hour = 3600 * SECOND;
+        audio.rebase(&mut sink, 5_000_000, hour).unwrap();
+        assert_eq!(audio.origin(), origin + hour);
+        audio.pump(&mut sink, false, 15_000_000).unwrap();
+        let times: Vec<i64> = sink.0.iter().map(|(_, time, _)| *time).collect();
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+        assert!(sink.0.iter().all(|(track, _, _)| *track < 5));
+        assert_eq!(audio.glitched_frames(), 0);
+        assert!(audio.states().is_empty());
     }
 }
