@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use clipper_capture::windows::{CaptureSession, CaptureSignal, list_sources};
 use clipper_core::pipeline::{FramePacer, RateMeter, recording_file_name};
 use clipper_core::recording::{
-    CaptureSource, REPLAY_NOT_RUNNING, RecorderCommand, RecorderEndpoint, RecorderEvent,
-    RecordingOptions, RecordingStats, ReplayOptions, StopReason,
+    CaptureSource, MAX_AUDIO_GAIN_PERCENT, REPLAY_NOT_RUNNING, RecorderCommand, RecorderEndpoint,
+    RecorderEvent, RecordingOptions, RecordingStats, ReplayOptions, StopReason,
 };
 use clipper_encoder::backends::media_foundation::{
     EncoderConfig, EncoderError, HardwareEncoder, MediaFoundation, SubmitOutcome,
@@ -29,7 +29,7 @@ use crate::logic::{
     ClipNames, Counters, Failure, FailureKind, Lifecycle, Published, Recovery, RecoveryDecision,
     StopOutcome, classify_hresult, classify_stop, fit_output_size, max_recovery_attempts,
     partial_path, publish_recording, replay_file_name, sweep_stale_partials, unique_file_name,
-    validate_replay_options,
+    valid_replay_duration, validate_replay_options,
 };
 use crate::recording_audio::{AudioPlan, AudioReporter, AudioTest, RecordingAudio};
 use crate::replay_session::{ReplaySession, WAKE_WAIT, encoder_failure};
@@ -161,7 +161,8 @@ struct Worker<'a> {
     /// Folder of the running replay's clips.
     replay_output: PathBuf,
     /// Source and settings of the last replay the user started: what an
-    /// automatic restart uses (never another source).
+    /// automatic restart uses (never another source). Live setting changes
+    /// are applied to it by `update_replay_options`, so a restart keeps them.
     replay_request: Option<(CaptureSource, ReplayOptions)>,
     /// Bounded automatic restart after GPU device loss or encoder failure.
     recovery: Recovery,
@@ -336,6 +337,11 @@ impl Worker<'_> {
 
     /// Returns `false` when the worker must exit.
     fn handle(&mut self, command: RecorderCommand) -> bool {
+        // An automatic restart (also one waiting for its retry delay) must
+        // keep the settings changed since the replay started.
+        if let Some((_, options)) = &mut self.replay_request {
+            update_replay_options(options, &command);
+        }
         // The user takes over: a pending automatic replay restart is dropped.
         if matches!(
             command,
@@ -1166,6 +1172,34 @@ fn send_without_hanging(
     }
 }
 
+/// Applies a live setting change to the options an automatic replay restart
+/// will use, so the restart keeps what the user changed since the start. Only
+/// settings change, never the capture source; unknown ids and invalid values
+/// are ignored like in the live path.
+fn update_replay_options(options: &mut ReplayOptions, command: &RecorderCommand) {
+    let audio = &mut options.recording.audio;
+    match command {
+        RecorderCommand::SetAudioSources(sources) => audio.clone_from(sources),
+        RecorderCommand::SetAudioGain {
+            source,
+            gain_percent,
+        } => {
+            if let Some(entry) = audio.sources.iter_mut().find(|s| s.id == *source) {
+                entry.gain_percent = (*gain_percent).min(MAX_AUDIO_GAIN_PERCENT);
+            }
+        }
+        RecorderCommand::SetAudioNoiseGate { source, settings } => {
+            if let Some(entry) = audio.sources.iter_mut().find(|s| s.id == *source) {
+                entry.noise_gate = *settings;
+            }
+        }
+        RecorderCommand::SetReplayDuration(duration) if valid_replay_duration(*duration) => {
+            options.duration = *duration;
+        }
+        _ => {}
+    }
+}
+
 const STOP_REPLAY_FIRST: &str = "Stop instant replay first.";
 
 #[allow(unsafe_code)]
@@ -1245,6 +1279,117 @@ fn code_text(code: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipper_core::recording::{
+        AudioSourceTarget, NoiseGateSettings, QualityProfile, RecordingAudioOptions,
+        RecordingAudioSource,
+    };
+
+    fn audio_source(id: u32, gain_percent: u16) -> RecordingAudioSource {
+        RecordingAudioSource {
+            id,
+            target: AudioSourceTarget::Desktop(None),
+            gain_percent,
+            noise_gate: NoiseGateSettings::default(),
+        }
+    }
+
+    fn replay_options() -> ReplayOptions {
+        ReplayOptions {
+            recording: RecordingOptions {
+                audio: RecordingAudioOptions {
+                    sources: vec![audio_source(1, 100), audio_source(2, 80)],
+                    separate_tracks: true,
+                },
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_mbps: 16,
+                profile: QualityProfile::Quality,
+                output_directory: PathBuf::from("clips"),
+            },
+            duration: Duration::from_secs(60),
+            memory_limit_bytes: 1 << 30,
+            cache_directory: None,
+            disk_limit_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn replay_restart_options_follow_live_setting_changes() {
+        let mut options = replay_options();
+        let original = options.clone();
+        let gain = |source, gain_percent| RecorderCommand::SetAudioGain {
+            source,
+            gain_percent,
+        };
+
+        update_replay_options(&mut options, &gain(2, 150));
+        assert_eq!(options.recording.audio.sources[1].gain_percent, 150);
+        update_replay_options(&mut options, &gain(1, u16::MAX));
+        assert_eq!(
+            options.recording.audio.sources[0].gain_percent,
+            MAX_AUDIO_GAIN_PERCENT
+        );
+        let before = options.clone();
+        update_replay_options(&mut options, &gain(99, 10));
+        assert_eq!(options, before, "unknown id is ignored");
+
+        let gate = NoiseGateSettings {
+            enabled: true,
+            threshold_db: -30.0,
+            ..NoiseGateSettings::default()
+        };
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioNoiseGate {
+                source: 2,
+                settings: gate,
+            },
+        );
+        assert_eq!(options.recording.audio.sources[1].noise_gate, gate);
+        assert_eq!(
+            options.recording.audio.sources[0].noise_gate,
+            NoiseGateSettings::default()
+        );
+        let before = options.clone();
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioNoiseGate {
+                source: 99,
+                settings: gate,
+            },
+        );
+        assert_eq!(options, before, "unknown id is ignored");
+
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetReplayDuration(Duration::from_secs(120)),
+        );
+        assert_eq!(options.duration, Duration::from_secs(120));
+        for invalid in [Duration::ZERO, Duration::from_secs(3601)] {
+            update_replay_options(&mut options, &RecorderCommand::SetReplayDuration(invalid));
+            assert_eq!(options.duration, Duration::from_secs(120));
+        }
+
+        // A source change replaces the list, keeping everything else.
+        let replacement = RecordingAudioOptions {
+            sources: vec![audio_source(7, 40)],
+            separate_tracks: false,
+        };
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioSources(replacement.clone()),
+        );
+        assert_eq!(options.recording.audio, replacement);
+        assert_eq!(options.recording.width, original.recording.width);
+        assert_eq!(options.memory_limit_bytes, original.memory_limit_bytes);
+
+        // Other commands change nothing.
+        let before = options.clone();
+        update_replay_options(&mut options, &RecorderCommand::SaveReplay);
+        update_replay_options(&mut options, &RecorderCommand::StopReplay);
+        assert_eq!(options, before);
+    }
 
     #[test]
     fn rounds_up_to_even() {
