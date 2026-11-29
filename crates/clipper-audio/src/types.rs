@@ -188,7 +188,9 @@ pub enum AudioEvent {
     DeviceChanged { track: usize, device: String },
     /// The ring was full; `frames` were discarded (consumer too slow).
     Overflow { track: usize, frames: u64 },
-    /// Unrecoverable for this track; the thread exited.
+    /// The track could not be opened after its startup retries. Reported once;
+    /// the thread keeps retrying every 2 s and `TrackStarted` follows on
+    /// success. Only `AudioError::Unsupported` is final (the thread exits).
     Failed { track: usize, message: String },
 }
 

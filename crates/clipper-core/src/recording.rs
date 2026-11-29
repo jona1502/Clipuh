@@ -425,7 +425,9 @@ pub enum RecorderEvent {
     RecordingFailed {
         message: String,
     },
-    /// Non-fatal error (e.g. source enumeration failed, invalid command).
+    /// Non-fatal error (e.g. source enumeration failed, invalid command), and
+    /// the notice that a recording was saved but its audio is incomplete
+    /// (sent just before `RecordingFinished`).
     Error {
         message: String,
     },
@@ -435,7 +437,8 @@ pub enum RecorderEvent {
     },
     ReplayStatus(ReplayStatus),
     /// The replay buffer stopped; `error` is set when it stopped on a failure
-    /// (capture lost, encoder failure, audio device removed...).
+    /// (capture lost, encoder failure...). A lost audio device does not stop
+    /// it: that source waits for the device and records silence.
     ReplayStopped {
         error: Option<String>,
     },

@@ -9,6 +9,14 @@
 //! an isolated track only if it owned one at session start. Gain and noise
 //! gate changes are live ([`RecordingAudio::set_gain`],
 //! [`RecordingAudio::set_noise_gate`]).
+//!
+//! Devices are handled strictly only where nothing has been recorded yet: a
+//! manual recording or audio test refuses to start when a selected device is
+//! missing. A replay start is tolerant, and so is a manual recording once it
+//! runs: a missing, lost or dead device becomes `Waiting`/`Failed` and
+//! records silence, dropped and late audio is counted (see
+//! [`RecordingAudio::loss`]), never fatal. A stall of the whole process is
+//! skipped, not recorded ([`RecordingAudio::rebase`]).
 //! Each source passes through its linked stereo gate before ramped gain and
 //! limiting, then feeds both mix and isolated tracks. Thresholds therefore
 //! remain independent of gain, Mute and Solo. Gating changes no timestamps.
@@ -32,6 +40,8 @@ use clipper_core::recording::{
 };
 use clipper_encoder::backends::media_foundation::HardwareEncoder;
 use clipper_encoder::backends::packet_encoder::PacketEncoder;
+
+use crate::logic::AudioLoss;
 
 /// Destination of mixed AAC-ready audio: the MP4 sink writer of a manual
 /// recording or the packet encoder feeding the replay buffer.
@@ -58,6 +68,15 @@ const METER_INTERVAL: Duration = Duration::from_millis(33);
 /// How often a composed desktop track's unseparable-application list is
 /// re-read for the UI status and the log.
 const NOTE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After a skipped stall, ring overflow is not counted for this long: the
+/// devices hand over the audio buffered during the stall in a burst.
+const STALL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Audio stamped this long after the video end still belongs to the time
+/// before a stall (the video end trails real time by about a frame and the
+/// worker step lasts up to 30 ms); anything later is the stalled time.
+const STALL_START_SLACK: i64 = 1_000_000;
 
 /// Mixer sources resolved against the session's capture source and the
 /// Windows version.
@@ -437,9 +456,10 @@ impl TrackRt {
 
 /// What one capture event does to a track. `Err` only for failures that must
 /// end the session (see [`RecordingAudio::start`]); `Ok(None)`: no change.
-/// Application tracks only ever become `Waiting`/`Failed`; device tracks end
-/// a manual recording when lost, but only turn `Waiting` in a tolerant
-/// (replay) session.
+/// Application tracks only ever become `Waiting`/`Failed`. Device tracks end a
+/// strict start (a manual recording that has not started yet) when lost or
+/// dead; in a tolerant session (replay, a manual recording that is running)
+/// they turn `Waiting`/`Failed` and render silence.
 fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<Live>, String> {
     Ok(match event {
         AudioEvent::TrackStarted { .. } => Some(Live::Capturing),
@@ -449,7 +469,7 @@ fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<
             None => return Err(format!("Audio source lost: {reason}")),
         },
         AudioEvent::Failed { message, .. } => {
-            if rt.process.is_none() && !rt.live_added {
+            if rt.process.is_none() && !rt.live_added && !tolerant {
                 return Err(format!("Audio capture failed: {message}"));
             }
             Some(Live::Failed(message))
@@ -457,6 +477,19 @@ fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<
         // Persistent counters cover even throttled or lost events.
         AudioEvent::Overflow { .. } | AudioEvent::DeviceChanged { .. } => None,
     })
+}
+
+/// The 5 s startup deadline passed. Device tracks that still have not started
+/// fail a strict start; a tolerant one keeps them `Waiting` for the device.
+fn expire_startup(tracks: &mut [TrackRt], tolerant: bool) -> Result<(), String> {
+    let waiting = |t: &&mut TrackRt| t.process.is_none() && t.live == Live::Starting;
+    if !tolerant && tracks.iter_mut().any(|t| waiting(&t)) {
+        return Err("Audio startup timed out; recording was not started.".into());
+    }
+    for track in tracks.iter_mut().filter(waiting) {
+        track.live = Live::Waiting("The audio device did not start yet; waiting for it.".into());
+    }
+    Ok(())
 }
 
 /// A desktop or microphone track whose device is not present cannot start:
@@ -496,9 +529,19 @@ pub struct RecordingAudio {
     last_note_check: Instant,
     origin: i64,
     initial_dropped: u64,
-    /// Replay: dropped and late audio is counted and rendered as silence, and
-    /// a lost device only turns its source `Waiting` instead of failing the
-    /// session. A dead device stream (`Failed`) still fails it.
+    /// While a stall is skipped: captured packets stamped later than this are
+    /// discarded instead of mixed (see [`Self::rebase`]).
+    ignore_after: Option<i64>,
+    /// Until then, ring overflow counts as part of a skipped stall.
+    settle_until: Option<Instant>,
+    /// Ring overflow seen by the last `ingest`, and the part of it that
+    /// belongs to skipped stalls.
+    seen_dropped: u64,
+    forgiven_dropped: u64,
+    /// Dropped and late audio is counted and rendered as silence, a lost
+    /// device only turns its source `Waiting` and a dead one `Failed`, instead
+    /// of failing the session. Replay is tolerant from its start, a manual
+    /// recording once it has started (see [`Self::set_tolerant`]).
     tolerant: bool,
     changed: bool,
 }
@@ -506,20 +549,34 @@ pub struct RecordingAudio {
 impl RecordingAudio {
     /// Starts capturing `plan`; `Ok(None)` when nothing is capturable.
     ///
-    /// Startup policy: device tracks (desktop, microphone) must start within
-    /// 5 s, else the session fails with an actionable error. Application
-    /// tracks may stay `Waiting` ("<exe> is not running") and render silence
-    /// until the audio engine finds the process (it re-resolves by
-    /// executable); the session never fails because an app is closed. During
-    /// the session a lost application track only becomes `Waiting` again.
-    /// A lost device track fails a manual recording; a replay keeps running
-    /// (silence, `Waiting`).
-    pub fn start(plan: AudioPlan, wake: SyncSender<()>) -> Result<Option<Self>, String> {
+    /// Startup policy: a strict start (`tolerant == false`: manual recording,
+    /// audio test) requires every selected device to exist and the device
+    /// tracks (desktop, microphone) to start within 5 s, else it fails with an
+    /// actionable error, since nothing has been recorded yet. A tolerant start
+    /// (replay) never fails for a device: one that is missing, lost or slow
+    /// keeps its track and layout slot as `Waiting`, and its audio arrives
+    /// once the device appears (the capture thread retries every second).
+    /// Application tracks may stay `Waiting` ("<exe> is not running") and
+    /// render silence until the audio engine finds the process (it
+    /// re-resolves by executable); the session never fails because an app is
+    /// closed. During the session a lost application track only becomes
+    /// `Waiting` again.
+    ///
+    /// Once running, a manual recording is tolerant too (see
+    /// [`Self::set_tolerant`]): a lost device track becomes `Waiting` or
+    /// `Failed` and records silence instead of ending the recording.
+    pub fn start(
+        plan: AudioPlan,
+        wake: SyncSender<()>,
+        tolerant: bool,
+    ) -> Result<Option<Self>, String> {
         if plan.routing.tracks.is_empty() {
             return Ok(None);
         }
-        for planned in &plan.routing.tracks {
-            check_device(planned)?;
+        if !tolerant {
+            for planned in &plan.routing.tracks {
+                check_device(planned)?;
+            }
         }
         let capture = AudioCapture::start_plan(&plan.routing, AudioConfig::default(), Some(wake))
             .map_err(|e| e.to_string())?;
@@ -551,7 +608,11 @@ impl RecordingAudio {
             last_note_check: Instant::now(),
             origin: 0,
             initial_dropped: 0,
-            tolerant: false,
+            ignore_after: None,
+            settle_until: None,
+            seen_dropped: 0,
+            forgiven_dropped: 0,
+            tolerant,
             changed: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -562,7 +623,8 @@ impl RecordingAudio {
         {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("Audio startup timed out; recording was not started.".into());
+                expire_startup(&mut this.tracks, tolerant)?;
+                break;
             }
             if let Ok(event) = this
                 .capture
@@ -591,6 +653,7 @@ impl RecordingAudio {
             }
         }
         this.initial_dropped = this.capture.dropped_frames();
+        this.seen_dropped = this.initial_dropped;
         this.changed = false;
         Ok(Some(this))
     }
@@ -650,7 +713,8 @@ impl RecordingAudio {
             &mut self.capture,
             &mut self.mixer,
             gain_of,
-            check_device,
+            // A device that is not there yet waits like one at session start.
+            |_| Ok(()),
         );
         for removed in &change.removed {
             self.tracks.retain(|t| t.index != removed.index);
@@ -736,19 +800,54 @@ impl RecordingAudio {
         self.origin
     }
 
-    /// Instant replay mode: audio gaps become silence plus a counter (see
-    /// [`RecordingAudio::glitched_frames`]) and a lost device only turns its
-    /// source `Waiting`.
+    /// Tolerant mode: audio gaps become silence plus a counter (see
+    /// [`RecordingAudio::glitched_frames`]), a lost device only turns its
+    /// source `Waiting` and a dead one `Failed`. Replay starts this way; a
+    /// manual recording switches to it once its strict start succeeded.
     pub fn set_tolerant(&mut self, tolerant: bool) {
         self.tolerant = tolerant;
     }
 
     /// Audio frames lost to ring overflow or the mixing window since start.
     pub fn glitched_frames(&self) -> u64 {
-        self.capture
-            .dropped_frames()
+        self.dropped_frames() + self.mixer.late_frames()
+    }
+
+    /// Ring overflow since start, without what belongs to a skipped stall.
+    fn dropped_frames(&self) -> u64 {
+        // Within the settling time the live count may still contain a burst
+        // the next `ingest` has not forgiven yet.
+        let total = if self.settling() {
+            self.seen_dropped
+        } else {
+            self.capture.dropped_frames()
+        };
+        total
             .saturating_sub(self.initial_dropped)
-            + self.mixer.late_frames()
+            .saturating_sub(self.forgiven_dropped)
+    }
+
+    fn settling(&self) -> bool {
+        self.settle_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// What this session lost of its audio so far, with the `error` of the
+    /// final pump (if it failed). The session keeps recording whatever
+    /// happens to its devices, so a manual recording reports the loss next to
+    /// the saved file instead of failing. Call after the final pump.
+    pub fn loss(&self, error: Option<String>) -> AudioLoss {
+        AudioLoss {
+            error,
+            // The capture engine latches any source loss per track, even when
+            // the bounded event channel dropped the notification.
+            interrupted: self
+                .tracks
+                .iter()
+                .any(|t| !t.loss_is_routine() && self.capture.track_failed(t.index)),
+            silent_device: self.missing_device_audio(),
+            lost_frames: self.glitched_frames(),
+        }
     }
 
     /// Mixer re-anchors of all sources (device clock drift against QPC or a
@@ -766,10 +865,11 @@ impl RecordingAudio {
     }
 
     /// The capture engine latches any source loss per track, which fails a
-    /// manual recording for every device track (application tracks and
+    /// strict session for every device track (application tracks and
     /// desktop remainders may come and go). Checked per track so an unrelated application track cannot
     /// mask a lost microphone when its event was dropped by the bounded
-    /// event channel.
+    /// event channel. A tolerant session never fails here; [`Self::loss`]
+    /// reports the same latch instead.
     fn check_latched_failure(&self) -> Result<(), String> {
         if !self.tolerant
             && self.tracks.iter().any(|t| {
@@ -781,6 +881,39 @@ impl RecordingAudio {
         Ok(())
     }
 
+    /// Skips a stall of the session clock (sleep, a suspended process): the
+    /// time between the end of the video (`video_end`, session-relative) and
+    /// now is cut out of both timelines. Everything captured up to the old
+    /// `video_end` is rendered first; then the mixer origin and this
+    /// session's origin move later by `shift`, so output timestamps stay
+    /// contiguous and audio captured before the stall can never play after it.
+    /// The caller moves its video clock by exactly the same `shift`.
+    pub fn rebase(
+        &mut self,
+        sink: &mut dyn AudioSink,
+        video_end: i64,
+        shift: i64,
+    ) -> Result<(), String> {
+        // The devices hand over what they buffered during the stall, stamped
+        // beyond the video end: that is the stalled time itself, so it is
+        // discarded unseen (neither late audio nor a re-anchor of its source).
+        // What overflows the capture rings meanwhile belongs to the stall as
+        // well: it is forgiven until the devices have settled.
+        self.settle_until = Some(Instant::now() + STALL_SETTLE);
+        self.ignore_after = Some(
+            self.origin
+                .saturating_add(video_end)
+                .saturating_add(STALL_START_SLACK),
+        );
+        // The clock already ran ahead, so this renders exactly up to the old
+        // video end (`min(now - lag, origin + video_end)`).
+        let result = self.pump(sink, false, video_end);
+        self.ignore_after = None;
+        self.mixer.rebase(shift);
+        self.origin = self.origin.saturating_add(shift);
+        result
+    }
+
     /// Starts the audio timeline at the first video sample (`qpc` ticks).
     pub fn start_at(&mut self, qpc: i64) {
         self.mixer.skip_to(qpc);
@@ -788,7 +921,11 @@ impl RecordingAudio {
 
     /// Moves captured packets into the mixer and applies capture events.
     fn ingest(&mut self, finish: bool) -> Result<(), String> {
+        let ignore_after = self.ignore_after;
         let push = |mixer: &mut TimelineMixer, frame: clipper_audio::AudioFrameRef<'_>| {
+            if ignore_after.is_some_and(|limit| frame.timestamp > limit) {
+                return;
+            }
             mixer.push_input(
                 frame.track,
                 frame.input,
@@ -811,11 +948,13 @@ impl RecordingAudio {
             }
         }
         self.refresh_notes();
+        let total = self.capture.dropped_frames();
+        if self.settling() {
+            self.forgiven_dropped += total.saturating_sub(self.seen_dropped);
+        }
+        self.seen_dropped = total;
         self.check_latched_failure()?;
-        let dropped = self
-            .capture
-            .dropped_frames()
-            .saturating_sub(self.initial_dropped);
+        let dropped = self.dropped_frames();
         if dropped > 0 && !self.tolerant {
             return Err(format!(
                 "Audio capture dropped {dropped} frames; recording is incomplete."
@@ -849,7 +988,8 @@ impl RecordingAudio {
         }
     }
 
-    /// A device track that never delivered a sample fails a finished clip;
+    /// A device track that never delivered a sample fails a finished clip of a
+    /// strict session (a tolerant one reports it, see [`Self::loss`]);
     /// application tracks and desktop remainders may legitimately have stayed
     /// silent.
     fn missing_device_audio(&self) -> bool {
@@ -874,7 +1014,7 @@ impl RecordingAudio {
         self.mixer.render_until(end, |track, time, samples| {
             encoder.submit_audio(track, samples, time)
         })?;
-        if finish && self.missing_device_audio() {
+        if finish && !self.tolerant && self.missing_device_audio() {
             return Err(
                 "An enabled audio source delivered no samples; clip is not reported as successful."
                     .into(),
@@ -985,8 +1125,8 @@ impl AudioTest {
         let (tx, wake) = std::sync::mpsc::sync_channel(1);
         let plan = AudioPlan::for_session(options, None);
         let reporter = AudioReporter::new(plan.idle_states());
-        let audio =
-            RecordingAudio::start(plan, tx)?.ok_or("Enable an audio source before testing.")?;
+        let audio = RecordingAudio::start(plan, tx, false)?
+            .ok_or("Enable an audio source before testing.")?;
         let path = directory.join(format!("Clipper_AudioTest_{}.wav", qpc_now_ticks()));
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -1424,8 +1564,8 @@ mod tests {
                 Ok(Some(Live::Failed("activation failed".into())))
             );
         }
-        // Devices present at session start keep their strict policy.
-        assert!(transition(&track(None, false), true, failed("gone")).is_err());
+        // Devices of a strict start keep their strict policy.
+        assert!(transition(&track(None, false), false, failed("gone")).is_err());
     }
 
     /// TEST M: a stream that exits after starting is reported, not kept
@@ -1563,16 +1703,20 @@ mod tests {
     }
 
     #[test]
-    fn lost_device_fails_a_manual_recording_but_not_a_replay() {
+    fn lost_device_fails_a_strict_start_but_not_a_tolerant_session() {
         let rt = track(None, false);
         assert!(transition(&rt, false, lost("unplugged")).is_err());
         assert_eq!(
             transition(&rt, true, lost("unplugged")),
             Ok(Some(Live::Waiting("unplugged".into())))
         );
-        // A dead stream fails either way.
+        // A dead stream fails a strict start, but only marks the source of a
+        // tolerant session (replay, running manual recording) as failed.
         assert!(transition(&rt, false, failed("gone")).is_err());
-        assert!(transition(&rt, true, failed("gone")).is_err());
+        assert_eq!(
+            transition(&rt, true, failed("gone")),
+            Ok(Some(Live::Failed("gone".into())))
+        );
     }
 
     #[test]
@@ -1618,7 +1762,96 @@ mod tests {
     fn no_sources_do_not_start_audio_workers() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let plan = AudioPlan::for_session(&options(Vec::new()), None);
-        assert!(RecordingAudio::start(plan, wake).unwrap().is_none());
+        assert!(RecordingAudio::start(plan, wake, false).unwrap().is_none());
+    }
+
+    /// A replay starts without the microphone and waits for it: the track
+    /// and its slot stay, audio arrives once the device appears.
+    #[test]
+    fn tolerant_start_waits_for_a_missing_microphone() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let audio = RecordingAudio::start(plan, wake, true)
+            .expect("a tolerant start never fails for a missing device")
+            .expect("the track is kept");
+        let states = audio.states();
+        assert_eq!(states.len(), 1);
+        assert!(
+            matches!(states[0].status, AudioSourceStatus::Waiting(_)),
+            "{:?}",
+            states[0].status
+        );
+    }
+
+    #[test]
+    fn strict_start_fails_for_a_missing_microphone() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let result = RecordingAudio::start(plan, wake, false);
+        assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    }
+
+    #[derive(Default)]
+    struct Recorded(Vec<(usize, i64, usize)>);
+
+    impl AudioSink for Recorded {
+        fn submit_audio(&mut self, track: usize, samples: &[f32], time: i64) -> Result<(), String> {
+            self.0.push((track, time, samples.len()));
+            Ok(())
+        }
+    }
+
+    /// A stall is skipped, not rendered: one hour passes between two pumps,
+    /// yet the output timeline continues where it was, in order, and a source
+    /// that waits for its device is not counted as lost audio.
+    #[test]
+    fn rebase_moves_both_origins_and_keeps_output_contiguous() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let mut audio = RecordingAudio::start(plan, wake, true).unwrap().unwrap();
+        let origin = audio.origin();
+        let hour = 3600 * 10_000_000;
+        let mut sink = Recorded::default();
+        audio.pump(&mut sink, true, 5_000_000).unwrap();
+        let rendered = sink.0.len();
+        assert!(rendered > 0);
+        audio.rebase(&mut sink, 5_000_000, hour).unwrap();
+        assert_eq!(audio.origin(), origin + hour);
+        // The next second of video continues at 0.5 s of audio time.
+        audio.pump(&mut sink, true, 15_000_000).unwrap();
+        let times: Vec<i64> = sink.0.iter().map(|(_, time, _)| *time).collect();
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+        assert!(*times.last().unwrap() < 15_000_000);
+        assert!(times.len() > rendered);
+        assert_eq!(audio.glitched_frames(), 0);
+    }
+
+    #[test]
+    fn startup_deadline_waits_when_tolerant_and_fails_when_strict() {
+        let mut starting = track(None, false);
+        starting.live = Live::Starting;
+        let mut quiet_app = track(Some("game.exe"), false);
+        quiet_app.live = Live::Starting;
+        let mut tracks = vec![starting, quiet_app];
+        let error = expire_startup(&mut tracks, false).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(tracks[0].live, Live::Starting, "unchanged on failure");
+        expire_startup(&mut tracks, true).unwrap();
+        assert!(matches!(&tracks[0].live, Live::Waiting(reason) if reason.contains("device")));
+        // Application tracks are settled elsewhere ("<exe> is not running").
+        assert_eq!(tracks[1].live, Live::Starting);
     }
 
     #[test]
@@ -1629,7 +1862,7 @@ mod tests {
             AudioSourceTarget::Desktop(Some("clipper-nonexistent-test-endpoint".into())),
         )]);
         let plan = AudioPlan::for_session(&sources, None);
-        let result = RecordingAudio::start(plan, wake);
+        let result = RecordingAudio::start(plan, wake, false);
         assert!(matches!(result, Err(message) if message.contains("unavailable")));
     }
 }

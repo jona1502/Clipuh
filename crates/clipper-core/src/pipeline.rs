@@ -38,6 +38,16 @@ impl FramePacer {
         }
     }
 
+    /// Moves an existing origin later by `shift` ticks (a skipped stall of the
+    /// clock). `next_due` stays in session time, so the frame grid continues
+    /// where it was; frames captured before the stall are rejected. No effect
+    /// before the origin is known.
+    pub fn rebase(&mut self, shift: i64) {
+        if let Some(origin) = &mut self.origin {
+            *origin = origin.saturating_add(shift);
+        }
+    }
+
     /// Nominal frame duration in 100 ns ticks.
     pub fn interval(&self) -> i64 {
         self.interval
@@ -132,6 +142,27 @@ mod tests {
     use super::*;
 
     const MS: i64 = 10_000;
+
+    #[test]
+    fn rebase_skips_a_stall_and_keeps_the_grid_in_session_time() {
+        let interval = TICKS_PER_SECOND / 60;
+        let mut pacer = FramePacer::with_origin(60, 1_000);
+        assert_eq!(pacer.accept(1_000), Some(0));
+        assert_eq!(pacer.accept(1_000 + interval), Some(interval));
+        let shift = 8 * 3600 * TICKS_PER_SECOND;
+        pacer.rebase(shift);
+        // A frame from before the stall is before the new origin.
+        assert_eq!(pacer.accept(1_000 + 2 * interval), None);
+        // Session time continues: the first frame after the stall lands just
+        // after the last one and is not seen as a gap.
+        let resumed = 1_000 + shift + 2 * interval;
+        assert_eq!(pacer.accept(resumed), Some(2 * interval));
+        assert_eq!(pacer.accept(resumed + interval), Some(3 * interval));
+        // Without an origin, there is nothing to move.
+        let mut fresh = FramePacer::new(60);
+        fresh.rebase(shift);
+        assert_eq!(fresh.accept(500), Some(0));
+    }
 
     #[test]
     fn pacer_starts_at_zero_and_halves_a_120hz_source_to_60fps() {

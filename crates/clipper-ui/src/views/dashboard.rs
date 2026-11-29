@@ -248,15 +248,12 @@ impl ClipperWindow {
             CaptureMenu::ReplayDuration => {
                 let seconds = REPLAY_DURATIONS_SECONDS[index];
                 self.config.replay.duration_seconds = seconds;
-                // Applied live; the buffer keeps capturing.
-                if matches!(
-                    self.recording.replay.phase,
-                    ReplayPhase::Starting | ReplayPhase::Running { .. }
-                ) {
-                    self.send(RecorderCommand::SetReplayDuration(
-                        std::time::Duration::from_secs(u64::from(seconds)),
-                    ));
-                }
+                // Applied live; the buffer keeps capturing. Always sent: the
+                // UI shows a replay that waits for its automatic restart as
+                // off, and the recorder ignores the command while idle.
+                self.send(RecorderCommand::SetReplayDuration(
+                    std::time::Duration::from_secs(u64::from(seconds)),
+                ));
             }
         }
         self.persist_config(cx);

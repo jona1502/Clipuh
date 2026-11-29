@@ -66,6 +66,12 @@ impl Input {
         }
     }
 
+    /// Forgets everything buffered and the expected next packet position.
+    fn invalidate(&mut self) {
+        self.positions.fill(-1);
+        self.next_position = None;
+    }
+
     /// Nothing left to render at or after `position`.
     fn drained(&self, position: i64) -> bool {
         self.next_position.is_none_or(|next| next <= position)
@@ -304,6 +310,24 @@ impl TimelineMixer {
         }
     }
 
+    /// Moves the origin later by `shift` ticks: a stall of the session clock
+    /// is skipped instead of being rendered as silence. `position` is not
+    /// touched, so the output timestamps stay contiguous. Everything captured
+    /// before the stall is dropped: older packets are ignored without
+    /// counting as late (`skipped_until`), buffered samples and the expected
+    /// continuation of every input are invalidated (stale audio must never
+    /// play after the skip, and the skip is no resync), and the gates restart.
+    pub fn rebase(&mut self, shift: i64) {
+        self.origin = self.origin.saturating_add(shift);
+        self.skipped_until = self.position;
+        for track in self.tracks.iter_mut().flatten() {
+            for input in &mut track.inputs {
+                input.invalidate();
+            }
+            track.gate.reset();
+        }
+    }
+
     pub fn all_sources_received(&self) -> bool {
         self.tracks.iter().flatten().all(|track| track.received > 0)
     }
@@ -340,6 +364,11 @@ impl TimelineMixer {
         };
         let first = ((i128::from(timestamp) - i128::from(origin)) * i128::from(SAMPLE_RATE)
             / i128::from(TICKS_PER_SECOND)) as i64;
+        // Entirely before the start of the timeline (`skip_to`, `rebase`):
+        // ignored, and no basis for the continuity of the packets after it.
+        if first.saturating_add((samples.len() / channels) as i64) <= skipped_until {
+            return;
+        }
         // Packet-clock jitter below 2 ms preserves sample continuity. Larger
         // clock offsets are corrected against QPC instead of accumulating drift.
         let first = match input.next_position {
@@ -701,6 +730,37 @@ mod tests {
             .unwrap();
         assert_eq!(first, Some((10 * TICKS_PER_SECOND, 0.25)));
         assert_eq!(mixer.late_frames(), 0);
+    }
+
+    #[test]
+    fn rebase_skips_a_stall_and_keeps_the_output_contiguous() {
+        let stall = 100 * TICKS_PER_SECOND;
+        let mut mixer = TimelineMixer::new(0, vec![1.0], false);
+        mixer.push(0, 0, 1, &[0.5; 480]);
+        render(&mut mixer, 100_000);
+        // Delivered before the stall, not rendered yet: must never play.
+        mixer.push(0, 100_000, 1, &[0.3; 480]);
+        mixer.rebase(stall);
+        // Packets stamped before the stall, or before the rendered position
+        // of the shifted timeline, are ignored without counting as late.
+        mixer.push(0, 50_000, 1, &[0.9; 480]);
+        mixer.push(0, stall, 1, &[0.9; 480]);
+        // Fresh audio after the skip, not continuing the old packets.
+        mixer.push(0, stall + 300_000, 1, &[0.25; 480]);
+        let mut blocks = Vec::new();
+        mixer
+            .render_until(stall + 400_000, |_, time, samples| {
+                blocks.push((time, samples[0]));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        // Time continues at the rendered position (480 frames = 10 ms).
+        assert_eq!(
+            blocks,
+            vec![(100_000, 0.0), (200_000, 0.0), (300_000, 0.25)]
+        );
+        assert_eq!(mixer.late_frames(), 0);
+        assert_eq!(mixer.resync_stats(), ResyncStats::default());
     }
 
     #[test]

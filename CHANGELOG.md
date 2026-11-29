@@ -15,6 +15,18 @@ process: [docs/versioning.md](docs/versioning.md).
   desktop track being dropped.
 - Audio sources added, removed, enabled, disabled or retargeted while Instant
   Replay runs are applied immediately, without restarting the replay.
+- Deleting a clip never deletes it permanently: where no Recycle Bin is available
+  (for example on network paths), the clip is kept and an error is shown.
+- A manual recording is no longer discarded because of an audio problem. Missing
+  audio is recorded as silence and reported once the file is saved.
+- Instant Replay and manual recordings with audio survive a stall of the recorder
+  (for example a suspended process). The stalled time is skipped, and the replay
+  buffer is kept.
+- Instant Replay starts even if a selected audio device is missing, and records it
+  once it is available.
+- Audio sources that failed to open or lost their device reconnect automatically.
+- An automatic replay restart keeps the audio settings and replay length changed
+  since the replay was started.
 
 ## [0.1.1] - 2026-11-20
 
