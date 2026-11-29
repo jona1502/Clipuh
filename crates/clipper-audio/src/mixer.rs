@@ -10,6 +10,11 @@
 //! source changes during instant replay). The number of isolated outputs is
 //! fixed at construction because it is the encoder's track topology; a
 //! source added later either reuses a reserved output or feeds the mix only.
+//! Which source feeds an output is not fixed: [`TimelineMixer::set_output`]
+//! moves a running source to another output (or none) with a one-block
+//! cross-fade, and [`TimelineMixer::output_in_use`] tells whether an output
+//! still carries audio (a fade, or the tail of a retired source) before it is
+//! handed on.
 
 use crate::gate::NoiseGate;
 use crate::types::{SAMPLE_RATE, TICKS_PER_SECOND};
@@ -78,10 +83,21 @@ impl Input {
     }
 }
 
+/// The part of a source that goes to one isolated output. It fades in and
+/// out over one block, so moving a source never steps its isolated signal.
+struct Send {
+    output: usize,
+    /// Applied right now; moves towards `target` by one block-step per sample.
+    level: f32,
+    /// 1 while the source feeds the output, 0 while it fades out.
+    target: f32,
+}
+
 struct Track {
     inputs: Vec<Input>,
-    /// Isolated output (encoder stream `output + 1`), if any.
-    output: Option<usize>,
+    /// Isolated outputs (encoder stream `output + 1`) the source feeds: at
+    /// most one steady one (`target == 1`) plus outputs fading out.
+    sends: Vec<Send>,
     /// Gain applied right now; moves towards `target` by `step` per sample.
     gain: f32,
     target: f32,
@@ -99,7 +115,14 @@ impl Track {
         let gain = sanitize_gain(gain);
         Self {
             inputs: Vec::new(),
-            output,
+            sends: output
+                .map(|output| Send {
+                    output,
+                    level: 1.0,
+                    target: 1.0,
+                })
+                .into_iter()
+                .collect(),
             gain,
             target: gain,
             step: 0.0,
@@ -210,6 +233,85 @@ impl TimelineMixer {
         if let Some(Some(track)) = self.tracks.get_mut(index) {
             track.retired = true;
         }
+    }
+
+    /// Moves running source `index` to isolated output `output` (`None`: no
+    /// isolated output, the source stays in the mix). The source itself, its
+    /// gate, gain and inputs are untouched; only its isolated send changes,
+    /// by a cross-fade over one block (480 frames). The old output keeps
+    /// carrying the fade until [`Self::output_in_use`] turns false, so it must
+    /// not be given to another source before. Moving back before the fade
+    /// ends continues from the current level. Out-of-range outputs count as
+    /// `None`, unknown sources are ignored.
+    pub fn set_output(&mut self, index: usize, output: Option<usize>) {
+        let output = output.filter(|o| *o < self.outputs);
+        let Some(track) = self.track_mut(index) else {
+            return;
+        };
+        for send in &mut track.sends {
+            send.target = if Some(send.output) == output {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        if let Some(output) = output
+            && !track.sends.iter().any(|send| send.output == output)
+        {
+            track.sends.push(Send {
+                output,
+                level: 0.0,
+                target: 1.0,
+            });
+        }
+    }
+
+    /// The isolated output source `index` feeds (not one that is only fading
+    /// out), if any.
+    pub fn output_of(&self, index: usize) -> Option<usize> {
+        self.track(index)?
+            .sends
+            .iter()
+            .find(|send| send.target > 0.0)
+            .map(|send| send.output)
+    }
+
+    /// Whether any source still renders into isolated output `output`: it
+    /// feeds it, fades out of it, or is a retired source whose tail has not
+    /// been rendered yet.
+    pub fn output_in_use(&self, output: usize) -> bool {
+        self.tracks
+            .iter()
+            .flatten()
+            .any(|track| Self::sends_into(track, output))
+    }
+
+    /// Like [`Self::output_in_use`], not counting source `index` (a source
+    /// that takes its own former output back).
+    pub fn output_in_use_by_other(&self, output: usize, index: usize) -> bool {
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, track)| track.as_ref())
+            .any(|track| Self::sends_into(track, output))
+    }
+
+    fn sends_into(track: &Track, output: usize) -> bool {
+        track
+            .sends
+            .iter()
+            .any(|send| send.output == output && (send.level > 0.0 || send.target > 0.0))
+    }
+
+    /// Session time (ticks) of the next sample to be rendered: where output
+    /// written from now on starts. Follows the rendering, jumps with
+    /// [`Self::skip_to`] and keeps counting across [`Self::rebase`], so it is
+    /// the time base of the encoder's packets (not QPC), and the right time
+    /// to record a change of what feeds an isolated output.
+    pub fn position_ticks(&self) -> i64 {
+        (i128::from(self.position) * i128::from(TICKS_PER_SECOND) / i128::from(SAMPLE_RATE))
+            as i64
     }
 
     /// Input `key` of source `index` ended (its stream stopped). Dropped once
@@ -448,6 +550,21 @@ impl TimelineMixer {
                             track.gain = track.target;
                         }
                     }
+                    for send in &mut track.sends {
+                        if send.level != send.target {
+                            let step = if send.target > send.level {
+                                1.0 / BLOCK as f32
+                            } else {
+                                -1.0 / BLOCK as f32
+                            };
+                            send.level += step;
+                            if (step > 0.0 && send.level >= send.target)
+                                || (step < 0.0 && send.level <= send.target)
+                            {
+                                send.level = send.target;
+                            }
+                        }
+                    }
                     let position = self.position + offset as i64;
                     let slot = position as usize % CAPACITY;
                     // Inputs of one source are disjoint captures: summed.
@@ -470,12 +587,18 @@ impl TimelineMixer {
                             0.0
                         };
                         self.mixed[offset * 2 + channel] += value;
-                        if let Some(output) = track.output {
-                            self.isolated[output * BLOCK * 2 + offset * 2 + channel] += value;
+                        for send in &track.sends {
+                            self.isolated[send.output * BLOCK * 2 + offset * 2 + channel] +=
+                                value * send.level;
                         }
                         track.peak = track.peak.max(soft_limit(value).abs());
                     }
                 }
+            }
+            for track in self.tracks.iter_mut().flatten() {
+                track
+                    .sends
+                    .retain(|send| send.level > 0.0 || send.target > 0.0);
             }
             for value in &mut self.mixed[..count * 2] {
                 *value = soft_limit(*value);
@@ -775,5 +898,117 @@ mod tests {
             .unwrap();
         assert_eq!(blocks, 100);
         assert!(mixer.late_frames() > 0);
+    }
+
+    /// The output position is session time: it follows the rendering, jumps
+    /// with `skip_to` and stays contiguous across `rebase` (the origin moves,
+    /// the position does not).
+    #[test]
+    fn position_ticks_is_session_time_of_the_next_output() {
+        let mut mixer = TimelineMixer::new(0, vec![1.0], false);
+        assert_eq!(mixer.position_ticks(), 0);
+        render(&mut mixer, 100_000);
+        assert_eq!(mixer.position_ticks(), 100_000);
+        mixer.rebase(50 * TICKS_PER_SECOND);
+        assert_eq!(mixer.position_ticks(), 100_000);
+        let mut late = TimelineMixer::new(0, vec![1.0], false);
+        late.skip_to(3 * TICKS_PER_SECOND);
+        assert_eq!(late.position_ticks(), 3 * TICKS_PER_SECOND);
+    }
+
+    fn column(blocks: &[(usize, Vec<f32>)], stream: usize) -> Vec<f32> {
+        blocks
+            .iter()
+            .filter(|(s, _)| *s == stream)
+            .flat_map(|(_, b)| b.iter().step_by(2).copied())
+            .collect()
+    }
+
+    /// Moving a running source to another output cross-fades its isolated
+    /// send over one block: both outputs together always carry the source
+    /// once, the mix never notices and nothing steps.
+    #[test]
+    fn set_output_cross_fades_without_touching_the_mix() {
+        let mut mixer = TimelineMixer::with_outputs(0, 2);
+        mixer.add_source(0, 1.0, Some(0));
+        mixer.push(0, 0, 1, &[0.5; 4 * 480]);
+        render(&mut mixer, 100_000);
+        assert_eq!(mixer.output_of(0), Some(0));
+        mixer.set_output(0, Some(1));
+        assert_eq!(mixer.output_of(0), Some(1));
+        // The old output is still carrying the fade: in use.
+        assert!(mixer.output_in_use(0));
+        let blocks = render(&mut mixer, 300_000);
+        let (mix, old, new) = (
+            column(&blocks, 0),
+            column(&blocks, 1),
+            column(&blocks, 2),
+        );
+        assert!(mix.iter().all(|v| *v == 0.5), "the mix is untouched");
+        for i in 0..mix.len() {
+            assert!((old[i] + new[i] - 0.5).abs() < 1e-4, "sample {i}");
+        }
+        assert!(old[0] > 0.49 && new[0] < 0.01);
+        assert!(old[1..].windows(2).all(|w| w[1] <= w[0]));
+        assert!(new[1..].windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(old[480], 0.0);
+        assert_eq!(new[480], 0.5);
+        // Once faded out the old output is free.
+        assert!(!mixer.output_in_use(0));
+        assert!(mixer.output_in_use(1));
+    }
+
+    /// Off and on again before the fade ends continues from the current
+    /// level (no restart from silence, no step).
+    #[test]
+    fn set_output_back_and_forth_continues_from_the_current_level() {
+        let mut mixer = TimelineMixer::with_outputs(0, 1);
+        mixer.add_source(0, 1.0, Some(0));
+        mixer.push(0, 0, 1, &[0.5; 4 * 480]);
+        render(&mut mixer, 100_000);
+        mixer.set_output(0, None);
+        let half = render(&mut mixer, 150_000);
+        let faded = column(&half, 1);
+        let last = *faded.last().unwrap();
+        assert!(last < 0.5 && last > 0.0, "{last}");
+        assert_eq!(mixer.output_of(0), None);
+        mixer.set_output(0, Some(0));
+        assert!(mixer.output_in_use(0));
+        let rest = column(&render(&mut mixer, 300_000), 1);
+        assert!(rest[0] >= last - 0.002, "no restart from silence");
+        assert!(rest.windows(2).all(|w| w[1] >= w[0] - 1e-6 && w[1] - w[0] < 0.002));
+        assert_eq!(*rest.last().unwrap(), 0.5);
+    }
+
+    /// A retired source keeps its output in use until its tail is rendered
+    /// and it is dropped, so the output is never handed to another source
+    /// while the tail still plays into it.
+    #[test]
+    fn a_retired_source_holds_its_output_until_it_is_dropped() {
+        let mut mixer = TimelineMixer::with_outputs(0, 1);
+        mixer.add_source(0, 1.0, Some(0));
+        mixer.push(0, 0, 1, &[0.5; 2 * 480]);
+        mixer.retire_source(0);
+        assert!(mixer.output_in_use(0));
+        render(&mut mixer, 100_000);
+        assert!(mixer.output_in_use(0), "one block of tail is left");
+        render(&mut mixer, 200_000);
+        assert!(!mixer.has_source(0));
+        assert!(!mixer.output_in_use(0));
+    }
+
+    #[test]
+    fn output_in_use_ignores_other_outputs_and_unknown_sources() {
+        let mut mixer = TimelineMixer::with_outputs(0, 3);
+        mixer.add_source(0, 1.0, Some(1));
+        assert!(!mixer.output_in_use(0));
+        assert!(mixer.output_in_use(1));
+        assert!(!mixer.output_in_use(2));
+        // Out of range outputs and unknown sources are ignored.
+        mixer.set_output(0, Some(9));
+        assert_eq!(mixer.output_of(0), None);
+        mixer.set_output(7, Some(0));
+        assert_eq!(mixer.output_of(7), None);
+        assert!(!mixer.output_in_use_by_other(1, 0));
     }
 }
