@@ -26,10 +26,11 @@ use clipper_replay::export::{ExportJob, ExportPrepare, Exporter, SavedClip};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::logic::{
-    ClipNames, Counters, Failure, FailureKind, Lifecycle, Published, Recovery, RecoveryDecision,
-    StopOutcome, classify_hresult, classify_stop, fit_output_size, max_recovery_attempts,
-    partial_path, publish_recording, replay_file_name, sweep_stale_partials, unique_file_name,
-    valid_replay_duration, validate_replay_options,
+    AUDIO_LAG_TICKS, AudioLoss, ClipNames, Counters, Failure, FailureKind, Lifecycle, Published,
+    Recovery, RecoveryDecision, StopOutcome, classify_hresult, classify_stop, clock_shift,
+    fit_output_size, max_recovery_attempts, partial_path, publish_recording, replay_file_name,
+    saved_notice, sweep_stale_partials, unique_file_name, valid_replay_duration,
+    validate_replay_options,
 };
 use crate::recording_audio::{AudioPlan, AudioReporter, AudioTest, RecordingAudio};
 use crate::replay_session::{ReplaySession, WAKE_WAIT, encoder_failure};
@@ -50,7 +51,6 @@ struct Recording {
     session: Option<CaptureSession>,
     encoder: HardwareEncoder,
     audio: Option<RecordingAudio>,
-    audio_failed: bool,
     video_end: i64,
     audio_reporter: AudioReporter,
     _d3d: D3DContext,
@@ -72,8 +72,32 @@ impl Recording {
             .snapshot(self.started.elapsed(), self.meter.rate())
     }
 
+    /// Skips a stall of the whole process (sleep/resume, a suspended process,
+    /// a blocked recorder thread) instead of ending the recording: the time
+    /// is cut out of audio and video by the same shift, so they stay in sync
+    /// and nothing is invented for it. Video-only recordings tolerate gaps and
+    /// have no second clock to compare. Must run before new frames are taken,
+    /// else the first frame after the stall would open a huge gap.
+    fn skip_stall(&mut self) -> Result<(), String> {
+        let Some(audio) = &mut self.audio else {
+            return Ok(());
+        };
+        let now = clipper_audio::windows::qpc_now_ticks() - audio.origin();
+        let Some(shift) = clock_shift(now, self.video_end) else {
+            return Ok(());
+        };
+        log(format_args!(
+            "recording: clock stalled for {:.1} s; skipped",
+            shift as f64 / 10_000_000.0
+        ));
+        let result = audio.rebase(&mut self.encoder, self.video_end, shift);
+        self.pacer.rebase(shift);
+        result
+    }
+
     /// Moves every pending capture frame through pacer and encoder.
     fn pump(&mut self) -> Result<(), String> {
+        self.skip_stall()?;
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
@@ -115,11 +139,7 @@ impl Recording {
             // `frame` drops here, returning its slot to the WGC pool.
         }
         if let Some(audio) = &self.audio {
-            let due = clipper_audio::windows::qpc_now_ticks() - audio.origin() - 800_000;
-            if due - self.video_end > 10_000_000 {
-                self.audio_failed = true;
-                return Err("Audio/video clock gap exceeded the bounded recovery window.".into());
-            }
+            let due = clipper_audio::windows::qpc_now_ticks() - audio.origin() - AUDIO_LAG_TICKS;
             // WGC is change-driven. Mark missing frames instead of letting
             // the synchronous sink writer stall audio while a scene is static.
             while self.video_end + self.pacer.interval() < due {
@@ -129,11 +149,8 @@ impl Recording {
                 self.video_end += self.pacer.interval();
             }
         }
-        if let Some(audio) = &mut self.audio
-            && let Err(message) = audio.pump(&mut self.encoder, false, self.video_end)
-        {
-            self.audio_failed = true;
-            return Err(message);
+        if let Some(audio) = &mut self.audio {
+            audio.pump(&mut self.encoder, false, self.video_end)?;
         }
         Ok(())
     }
@@ -957,15 +974,16 @@ impl Worker<'_> {
 
     /// Finalizes the active recording after `begin_stop` succeeded.
     fn stop_recording_started(&mut self, reason: StopReason, failure: Option<String>) {
-        let Some(recording) = self.recording.take() else {
+        let Some(mut recording) = self.recording.take() else {
             self.lifecycle.stopped();
             return;
         };
+        // A stop right after a stall must not open a huge gap at the end.
+        let stall_error = recording.skip_stall().err();
         let Recording {
             session,
             mut encoder,
             mut audio,
-            audio_failed,
             video_end: _,
             audio_reporter: _,
             _d3d,
@@ -980,26 +998,26 @@ impl Worker<'_> {
         // Stop frames first, then drain and finalize the encoder.
         drop(session);
         let stats = counters.snapshot(started.elapsed(), meter.rate());
-        let audio_finish = audio.as_mut().map_or(Ok(()), |audio| {
-            let end = clipper_audio::windows::qpc_now_ticks().saturating_sub(audio.origin());
-            encoder
-                .video_gap(end)
-                .map_err(|error| encoder_message(&error))?;
-            audio.pump(&mut encoder, true, end)
-        });
+        // The audio must never decide whether the recording is kept: the
+        // encoder is always finalized, and only it and the frame count judge
+        // success. What the audio lost is collected first and reported next
+        // to the saved file.
+        let loss = match audio.as_mut() {
+            Some(audio) => {
+                let end = clipper_audio::windows::qpc_now_ticks().saturating_sub(audio.origin());
+                let result = encoder
+                    .video_gap(end)
+                    .map_err(|error| encoder_message(&error))
+                    .and_then(|()| audio.pump(&mut encoder, true, end));
+                audio.loss(stall_error.or(result.err()))
+            }
+            None => AudioLoss::default(),
+        };
         drop(audio);
         AudioReporter::finish(self.endpoint);
-        let finish = encoder
-            .finish()
-            .map_err(|error| encoder_message(&error))
-            .and(audio_finish);
+        let finish = encoder.finish().map_err(|error| encoder_message(&error));
         drop(_d3d);
 
-        let finish = if audio_failed {
-            Err(failure.clone().unwrap_or_default())
-        } else {
-            finish
-        };
         let outcome = match classify_stop(counters.encoded, finish) {
             StopOutcome::Success => {
                 // Best effort: an unnamed file is still a complete recording.
@@ -1041,7 +1059,9 @@ impl Worker<'_> {
         self.lifecycle.stopped();
         match outcome {
             Ok(path) => {
-                if let Some(message) = failure {
+                // The file is published: say what the audio lost, if
+                // anything, together with the reason the recording stopped.
+                if let Some(message) = saved_notice(failure, &loss) {
                     self.error(message);
                 }
                 self.send(RecorderEvent::RecordingFinished {
@@ -1106,14 +1126,20 @@ fn build_recording(
 
     // Initialize expensive GPU/codec resources before audio starts, otherwise
     // hardware encoder discovery can overflow the bounded audio rings.
-    let audio = RecordingAudio::start(plan, wake_tx, false)?;
+    // Strict: a device that is missing now is an actionable error, since
+    // nothing has been recorded yet.
+    let mut audio = RecordingAudio::start(plan, wake_tx, false)?;
+    // From here on, whatever happens to a device or its audio never costs the
+    // recording: silence and a report instead of a deleted file.
+    if let Some(audio) = &mut audio {
+        audio.set_tolerant(true);
+    }
     let origin = audio.as_ref().map(RecordingAudio::origin);
 
     Ok(Recording {
         session: Some(session),
         encoder,
         audio,
-        audio_failed: false,
         video_end: 0,
         audio_reporter,
         _d3d: d3d,

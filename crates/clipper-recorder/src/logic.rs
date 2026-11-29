@@ -712,6 +712,54 @@ pub fn classify_stop(frames_encoded: u64, finish: Result<(), String>) -> StopOut
     }
 }
 
+/// What a finished manual recording lost of its audio. Collected before the
+/// audio is dropped; a recording with audio problems is still published when
+/// its file is valid, and the loss is reported next to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioLoss {
+    /// The final audio pump failed (encoder or capture error).
+    pub error: Option<String>,
+    /// A device source was interrupted at some point (unplugged, lost).
+    pub interrupted: bool,
+    /// An enabled device delivered no sound at all.
+    pub silent_device: bool,
+    /// Audio frames lost to ring overflow or the mixing window.
+    pub lost_frames: u64,
+}
+
+/// The notice of a recording that was saved with incomplete audio, or `None`
+/// when nothing was lost. Only to be used once the file was published.
+pub fn audio_loss_notice(loss: &AudioLoss) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(error) = &loss.error {
+        parts.push(error.trim_end_matches('.').to_owned());
+    }
+    if loss.interrupted {
+        parts.push("an audio device was interrupted".into());
+    }
+    if loss.silent_device {
+        parts.push("an enabled audio device delivered no sound".into());
+    }
+    if loss.lost_frames > 0 {
+        parts.push(format!("audio frames lost: {}", loss.lost_frames));
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "The recording was saved, but its audio is incomplete: {}.",
+            parts.join("; ")
+        )
+    })
+}
+
+/// The one non-fatal message of a recording that was saved: the stop cause
+/// (if any) and the audio loss notice (if any).
+pub fn saved_notice(cause: Option<String>, loss: &AudioLoss) -> Option<String> {
+    match (cause, audio_loss_notice(loss)) {
+        (Some(cause), Some(loss)) => Some(format!("{}. {loss}", cause.trim_end_matches('.'))),
+        (cause, loss) => cause.or(loss),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
     pub captured: u64,
@@ -949,6 +997,62 @@ mod tests {
         assert_eq!(
             classify_stop(10, Err("disk".into())),
             StopOutcome::Failure("disk".into())
+        );
+    }
+
+    const LOSS_PREFIX: &str = "The recording was saved, but its audio is incomplete: ";
+
+    #[test]
+    fn audio_loss_notice_lists_every_loss_and_stays_silent_without_one() {
+        assert_eq!(audio_loss_notice(&AudioLoss::default()), None);
+        let all = AudioLoss {
+            error: Some("the encoder rejected audio.".into()),
+            interrupted: true,
+            silent_device: true,
+            lost_frames: 4800,
+        };
+        let expected = [
+            "the encoder rejected audio",
+            "an audio device was interrupted",
+            "an enabled audio device delivered no sound",
+            "audio frames lost: 4800",
+        ]
+        .join("; ");
+        assert_eq!(
+            audio_loss_notice(&all),
+            Some(format!("{LOSS_PREFIX}{expected}."))
+        );
+        let one = AudioLoss {
+            interrupted: true,
+            ..AudioLoss::default()
+        };
+        assert_eq!(
+            audio_loss_notice(&one),
+            Some(format!("{LOSS_PREFIX}an audio device was interrupted."))
+        );
+    }
+
+    #[test]
+    fn saved_notice_combines_the_stop_cause_with_the_audio_loss() {
+        let none = AudioLoss::default();
+        let lost = AudioLoss {
+            lost_frames: 1,
+            ..AudioLoss::default()
+        };
+        let loss_text = format!("{LOSS_PREFIX}audio frames lost: 1.");
+        assert_eq!(saved_notice(None, &none), None);
+        assert_eq!(
+            saved_notice(Some("capture stopped".into()), &none).as_deref(),
+            Some("capture stopped")
+        );
+        assert_eq!(saved_notice(None, &lost), Some(loss_text.clone()));
+        assert_eq!(
+            saved_notice(Some("capture stopped.".into()), &lost),
+            Some(format!("capture stopped. {loss_text}"))
+        );
+        assert_eq!(
+            saved_notice(Some("capture stopped".into()), &lost),
+            Some(format!("capture stopped. {loss_text}"))
         );
     }
 

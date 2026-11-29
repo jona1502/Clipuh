@@ -33,6 +33,8 @@ use clipper_core::recording::{
 use clipper_encoder::backends::media_foundation::HardwareEncoder;
 use clipper_encoder::backends::packet_encoder::PacketEncoder;
 
+use crate::logic::AudioLoss;
+
 /// Destination of mixed AAC-ready audio: the MP4 sink writer of a manual
 /// recording or the packet encoder feeding the replay buffer.
 pub trait AudioSink {
@@ -783,6 +785,24 @@ impl RecordingAudio {
             + self.mixer.late_frames()
     }
 
+    /// What this session lost of its audio so far, with the `error` of the
+    /// final pump (if it failed). The session keeps recording whatever
+    /// happens to its devices, so a manual recording reports the loss next to
+    /// the saved file instead of failing. Call after the final pump.
+    pub fn loss(&self, error: Option<String>) -> AudioLoss {
+        AudioLoss {
+            error,
+            // The capture engine latches any source loss per track, even when
+            // the bounded event channel dropped the notification.
+            interrupted: self
+                .tracks
+                .iter()
+                .any(|t| !t.loss_is_routine() && self.capture.track_failed(t.index)),
+            silent_device: self.missing_device_audio(),
+            lost_frames: self.glitched_frames(),
+        }
+    }
+
     /// Mixer re-anchors of all sources (device clock drift against QPC or a
     /// timestamp discontinuity), for the session diagnostics.
     pub fn resync_stats(&self) -> clipper_audio::mixer::ResyncStats {
@@ -798,10 +818,11 @@ impl RecordingAudio {
     }
 
     /// The capture engine latches any source loss per track, which fails a
-    /// manual recording for every device track (application tracks and
+    /// strict session for every device track (application tracks and
     /// desktop remainders may come and go). Checked per track so an unrelated application track cannot
     /// mask a lost microphone when its event was dropped by the bounded
-    /// event channel.
+    /// event channel. A tolerant session never fails here; [`Self::loss`]
+    /// reports the same latch instead.
     fn check_latched_failure(&self) -> Result<(), String> {
         if !self.tolerant
             && self.tracks.iter().any(|t| {
@@ -811,6 +832,27 @@ impl RecordingAudio {
             return Err("An audio source failed; recording is incomplete.".into());
         }
         Ok(())
+    }
+
+    /// Skips a stall of the session clock (sleep, a suspended process): the
+    /// time between the end of the video (`video_end`, session-relative) and
+    /// now is cut out of both timelines. Everything captured up to the old
+    /// `video_end` is rendered first; then the mixer origin and this
+    /// session's origin move later by `shift`, so output timestamps stay
+    /// contiguous and audio captured before the stall can never play after it.
+    /// The caller moves its video clock by exactly the same `shift`.
+    pub fn rebase(
+        &mut self,
+        sink: &mut dyn AudioSink,
+        video_end: i64,
+        shift: i64,
+    ) -> Result<(), String> {
+        // The clock already ran ahead, so this renders exactly up to the old
+        // video end (`min(now - lag, origin + video_end)`).
+        let result = self.pump(sink, false, video_end);
+        self.mixer.rebase(shift);
+        self.origin = self.origin.saturating_add(shift);
+        result
     }
 
     /// Starts the audio timeline at the first video sample (`qpc` ticks).
@@ -881,7 +923,8 @@ impl RecordingAudio {
         }
     }
 
-    /// A device track that never delivered a sample fails a finished clip;
+    /// A device track that never delivered a sample fails a finished clip of a
+    /// strict session (a tolerant one reports it, see [`Self::loss`]);
     /// application tracks and desktop remainders may legitimately have stayed
     /// silent.
     fn missing_device_audio(&self) -> bool {
@@ -906,7 +949,7 @@ impl RecordingAudio {
         self.mixer.render_until(end, |track, time, samples| {
             encoder.submit_audio(track, samples, time)
         })?;
-        if finish && self.missing_device_audio() {
+        if finish && !self.tolerant && self.missing_device_audio() {
             return Err(
                 "An enabled audio source delivered no samples; clip is not reported as successful."
                     .into(),
@@ -1689,6 +1732,45 @@ mod tests {
         let plan = AudioPlan::for_session(&sources, None);
         let result = RecordingAudio::start(plan, wake, false);
         assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    }
+
+    #[derive(Default)]
+    struct Recorded(Vec<(usize, i64, usize)>);
+
+    impl AudioSink for Recorded {
+        fn submit_audio(&mut self, track: usize, samples: &[f32], time: i64) -> Result<(), String> {
+            self.0.push((track, time, samples.len()));
+            Ok(())
+        }
+    }
+
+    /// A stall is skipped, not rendered: one hour passes between two pumps,
+    /// yet the output timeline continues where it was, in order, and a source
+    /// that waits for its device is not counted as lost audio.
+    #[test]
+    fn rebase_moves_both_origins_and_keeps_output_contiguous() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let mut audio = RecordingAudio::start(plan, wake, true).unwrap().unwrap();
+        let origin = audio.origin();
+        let hour = 3600 * 10_000_000;
+        let mut sink = Recorded::default();
+        audio.pump(&mut sink, true, 5_000_000).unwrap();
+        let rendered = sink.0.len();
+        assert!(rendered > 0);
+        audio.rebase(&mut sink, 5_000_000, hour).unwrap();
+        assert_eq!(audio.origin(), origin + hour);
+        // The next second of video continues at 0.5 s of audio time.
+        audio.pump(&mut sink, true, 15_000_000).unwrap();
+        let times: Vec<i64> = sink.0.iter().map(|(_, time, _)| *time).collect();
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+        assert!(*times.last().unwrap() < 15_000_000);
+        assert!(times.len() > rendered);
+        assert_eq!(audio.glitched_frames(), 0);
     }
 
     #[test]

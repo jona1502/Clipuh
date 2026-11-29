@@ -605,6 +605,34 @@ mod tests {
         assert_eq!(s.error.as_deref(), Some("boom"));
     }
 
+    /// A recording saved with incomplete audio sends its notice as a
+    /// non-fatal error just before `RecordingFinished`: the clip is shown as
+    /// finished and the notice stays visible.
+    #[test]
+    fn notice_of_a_saved_recording_survives_its_finish() {
+        let mut s = RecordingState::default();
+        s.begin_start();
+        s.apply(RecorderEvent::RecordingStarted {
+            path: "a.mp4".into(),
+            encoder: "hw".into(),
+        });
+        s.begin_stop();
+        s.apply(RecorderEvent::Error {
+            message: "The recording was saved, but its audio is incomplete: x.".into(),
+        });
+        s.apply(RecorderEvent::RecordingFinished {
+            path: "a.mp4".into(),
+            stats: RecordingStats::default(),
+            reason: StopReason::User,
+        });
+        assert_eq!(s.phase, Phase::Idle);
+        assert!(s.finished.is_some());
+        assert_eq!(
+            s.error.as_deref(),
+            Some("The recording was saved, but its audio is incomplete: x.")
+        );
+    }
+
     #[test]
     fn elapsed_formatting() {
         assert_eq!(format_elapsed(Duration::from_secs(0)), "00:00");
