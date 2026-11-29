@@ -177,8 +177,10 @@ UI row change (toggle, add, remove, device/application choice)
   -> persist settings + RecorderCommand::SetAudioSources(recording_options)
   -> worker: only a running replay applies it (ReplaySession::reconfigure_audio)
   -> RecordingAudio::reconfigure
-       AudioPlan::replan (same captured window, same separate-tracks setting)
-       LiveRouting::apply  (crates/clipper-audio/src/live.rs)
+       AudioPlan::replan_with (same captured window, the new separate-tracks setting)
+       LiveRouting::update (crates/clipper-audio/src/live.rs)
+         separate tracks off: every slot is released first; on: after the changes
+         LiveRouting::apply
          routing::diff(running, next): unchanged tracks keep running
          removed tracks: AudioCapture::remove_track (signal only) + mixer retire
          new tracks: device check, AudioCapture::add_track, mixer add_source
@@ -193,11 +195,14 @@ UI row change (toggle, add, remove, device/application choice)
 - A failure of a live-added device marks only that source `Failed`
   (`TrackRt::live_added`); devices present at session start keep their
   existing policy.
-- Manual recordings and the audio test keep their sources until they end
-  (the UI keeps showing "Applies to the next recording or replay." there).
-- A replay that started with no audio source has no audio tracks; its
-  sources report "This session started without audio; restart it to record
-  audio." instead of pretending to capture.
+- Manual recordings and the audio test keep their sources and their track
+  layout until they end (the UI shows "Applies to the next recording." there,
+  also for the separate-tracks toggle; a running replay shows no such hint,
+  it applies both live).
+- A replay that started with no audio source has an audio session anyway
+  (`AudioCapture::start_empty`, no thread): the mix and four reserve tracks
+  encode silence until the first source is added, which then needs no
+  restart. A clip made while no source was planned has no audio track.
 
 ### Worker lifecycle and concurrency
 
@@ -215,6 +220,43 @@ UI row change (toggle, add, remove, device/application choice)
 - All channels are bounded (part hand-over channel `2 * MAX_PARTS`, events
   `event_capacity`, rings `ring_ms`).
 
+### Replay slots (live tracks)
+
+- Rules: with separate tracks on, every running source owns one of four slots.
+  A source takes (1) the slot it owned last if free, else (2) a never used one,
+  else (3) the one released longest ago (slots that still carry a tail last).
+  A kept track never changes slots, also not when another source is replaced; a
+  track restarted by `routing::diff` for the same source (another device, other
+  exclusions, another application) is again its source's former slot; a failed
+  `add_track` claims nothing. `separate_tracks` off releases all slots (every
+  source stays in the mix, capture and gain untouched), on assigns them again,
+  returning sources first.
+- Tails: a removed source's slot is released only when the mixer no longer
+  renders into it (`TimelineMixer::output_in_use`), and the timeline says so
+  at that moment. If a source must take a slot that still carries a tail (four
+  slots taken and one is replaced, or a source is retargeted), it owns the slot
+  immediately but its isolated send is attached after the tail ended
+  (`LiveRouting::settle`, every pump); until then it is in the mix only. So
+  the tail is never mixed into the new owner's isolated track, never cut, and
+  the timeline covers it. Moving a source between outputs (the toggle) is a
+  one-block cross-fade of the isolated send (`TimelineMixer::set_output`):
+  no click, the mix never changes.
+- Timeline: every slot change is a `SlotChange` at the mixer's session
+  position; key = source id + what it captures (`PlannedTrack::owner_key`; the
+  desktop in full, without one app or without several shares one key and
+  slot, a retargeted application or another output device is a new key). The
+  recorder (`track_log.rs`) turns them into the `TrackTimeline` of every
+  snapshot, with all five audio tracks explicit from session time 0.
+- Tests: `crates/clipper-audio/src/live_slots_tests.rs` (rules, tails with the
+  real mixer, toggle, failed add, retarget, desktop variants, and a seeded run
+  of 1100 random operations that checks after every step that no slot is
+  shared, a kept source never moves, no isolated block carries two sources and
+  the timeline names the source that is really in each block, and after settling
+  that timeline, routing and mixer agree and unused slots have no owner),
+  `track_log.rs` (a session of changes resolved per clip interval) and
+  `recording_audio.rs` (zero-source start, live changes, stall and late video
+  start, manual layout unchanged).
+
 ### Mixer, replay continuity and timestamps
 
 - The mixer is addressed by QPC position against the session origin. A new
@@ -222,16 +264,22 @@ UI row change (toggle, add, remove, device/application choice)
   synthesized; the mix timeline is not reset or shifted (TEST P/Q/T).
 - A removed source's already captured tail is rendered, then the source is
   dropped (`retire_source`); a finished part likewise
-  (`retire_input`).
+  (`retire_input`). In a replay the isolated output the source fed counts as
+  occupied until then (`TimelineMixer::output_in_use`); see "Replay slots".
 - Gain ramps, noise gates, dB mapping, the soft limiter and the Combined/Mix
   stream are unchanged; `TimelineMixer::new` keeps its exact behavior (all
   previous mixer and A/V-sync tests pass unchanged).
-- Encoder topology is fixed per session (an MP4/replay packet stream cannot
+- The topology of a manual recording's file is fixed (an MP4 stream cannot
   gain tracks midway). With separate tracks, each isolated output stays owned
   by the source it was created for: a removed source leaves it silent, the
   same source re-enabled gets it back, and a newly added source is recorded
   in the mix only, with the status note "Recorded in the mix; its own track
-  starts with the next session."
+  starts with the next session." (`LiveRouting::new`, fixed outputs). A manual
+  recording never applies live source changes, so this only describes the
+  routing layer.
+- A replay always encodes the mix plus four reserve slots (`LiveRouting::replay`,
+  see "Replay slots"); the source changes above and the separate-tracks toggle
+  take effect live.
 - Replacing one source's stream (other device, other app, desktop exclusion
   changed) stops the old stream before the new one starts: a short gap on
   that source only, never doubled audio.
@@ -314,7 +362,7 @@ source N: Not in desktop audio ...`), pass/fail.
 | 14 | stop replay right after adding a source | clean stop, no orphan threads |
 | 15 | save replay before and after live changes | both valid, history kept |
 | 16 | levels, gain, mute, solo, gate after live changes | unchanged behavior |
-| 17 | separate tracks on, add source live | in Mix, note says own track next session |
+| 17 | separate tracks on, add source live | in Mix and in its own reserve track from then on, no restart; the clip names it |
 | 18 | no duplicate or missing game audio | game exactly once in the mix |
 | 19 | Spotify started from Explorer, Explorer plays a sound | Desktop note lists explorer.exe |
 | 20 | Windows notification sound with 2 apps separated | missing from Desktop, note lists system sounds |

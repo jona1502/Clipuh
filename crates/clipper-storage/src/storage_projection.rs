@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use clipper_core::recording::AAC_TRACK_BITRATE_BPS;
+use clipper_core::recording::{AAC_TRACK_BITRATE_BPS, REPLAY_AUDIO_TRACKS};
 use clipper_core::storage_estimate::{
     EstimateError, HybridEstimate, estimate_hybrid, estimate_size,
 };
@@ -13,12 +13,20 @@ use crate::config::{AppConfig, VideoCodec};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageProjection {
     pub video_bps: u64,
+    /// Audio of a saved clip or manual recording: only the tracks that are
+    /// written (the mix plus one per planned source with separate tracks).
     pub audio_bps: u64,
     pub audio_tracks: u32,
+    /// Audio the replay buffer holds: the mix plus four reserve tracks are
+    /// always encoded (silence included), whatever the sources are.
+    pub replay_audio_bps: u64,
+    pub replay_audio_tracks: u32,
     pub variable_bitrate: bool,
     /// Estimated file sizes for 30, 60, 120, and 300 second recordings.
     pub sizes: [u64; 4],
     pub replay_duration_seconds: u64,
+    /// Placement of the whole replay buffer (video plus
+    /// [`Self::replay_audio_tracks`] audio tracks) across RAM and SSD.
     pub replay: HybridEstimate,
 }
 
@@ -65,6 +73,8 @@ impl AppConfig {
         let video_bps = u64::from(tuning.bitrate_bps);
         let audio_tracks = self.audio.recording_options().encoded_track_count();
         let audio_bps = u64::from(audio_tracks) * u64::from(AAC_TRACK_BITRATE_BPS);
+        // The replay buffer encodes all its audio tracks all the time.
+        let replay_audio_bps = u64::from(REPLAY_AUDIO_TRACKS) * u64::from(AAC_TRACK_BITRATE_BPS);
         // Current MP4 estimates exclude container overhead until it is measured.
         const CONTAINER_OVERHEAD_BASIS_POINTS: u16 = 0;
 
@@ -83,7 +93,7 @@ impl AppConfig {
         let replay_duration_seconds = u64::from(self.replay.duration_seconds);
         let replay_total_bytes = estimate_size(
             video_bps,
-            audio_bps,
+            replay_audio_bps,
             replay_duration_seconds,
             CONTAINER_OVERHEAD_BASIS_POINTS,
         )
@@ -95,6 +105,8 @@ impl AppConfig {
             video_bps,
             audio_bps,
             audio_tracks,
+            replay_audio_bps,
+            replay_audio_tracks: REPLAY_AUDIO_TRACKS,
             variable_bitrate: tuning.rate_control == RateControl::PeakConstrainedVbr,
             sizes,
             replay_duration_seconds,

@@ -300,8 +300,10 @@ impl ClipperWindow {
             }
         };
         let video = (options.width, options.height, options.fps);
+        let separate = options.audio.separate_tracks;
         if self.send(RecorderCommand::StartRecording { source, options }) {
             self.active_video = Some(video);
+            self.audio_fixed_separate = Some(separate);
             self.storage_projection_run
                 .start_accepted(self.storage_projection_cache.snapshot());
             self.recording.begin_start();
@@ -323,6 +325,9 @@ impl ClipperWindow {
     pub(super) fn refresh_active_video(&mut self) {
         if self.recording.phase == Phase::Idle && self.recording.replay.phase == ReplayPhase::Off {
             self.active_video = None;
+        }
+        if self.recording.phase == Phase::Idle && !self.audio_testing {
+            self.audio_fixed_separate = None;
         }
     }
 

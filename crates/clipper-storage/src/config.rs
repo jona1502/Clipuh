@@ -1580,15 +1580,48 @@ mod tests {
             [62_160_000, 124_320_000, 248_640_000, 621_600_000]
         );
         assert_eq!(projection.replay_duration_seconds, 60);
+        // The replay buffer always holds the mix plus four reserve tracks
+        // (16 Mbps + 5 x 192 kbps for 60 s), whatever the sources are; a saved
+        // clip (`sizes`) holds only the tracks that were used.
+        assert_eq!(projection.replay_audio_tracks, 5);
+        assert_eq!(projection.replay_audio_bps, 960_000);
         assert_eq!(
             projection.replay,
             clipper_core::storage_estimate::HybridEstimate {
-                total_bytes: 124_320_000,
+                total_bytes: 127_200_000,
                 ram_budget_bytes: 67_108_864,
                 estimated_ram_bytes: 67_108_864,
-                estimated_ssd_bytes: 57_211_136,
+                estimated_ssd_bytes: 60_091_136,
             }
         );
+    }
+
+    /// The buffer's audio cost does not depend on the sources or on separate
+    /// tracks (silence is encoded into every reserve track); the estimates of
+    /// a clip or a manual recording follow the tracks that are written.
+    #[test]
+    fn replay_buffer_estimate_counts_five_tracks_and_clips_only_written_ones() {
+        for (desktop, microphone, separate_tracks, clip_tracks) in [
+            (false, false, true, 0),
+            (true, true, false, 1),
+            (false, true, true, 2),
+            (true, true, true, 3),
+        ] {
+            let mut config = AppConfig::default();
+            config.audio.sources[0].enabled = desktop;
+            config.audio.sources[1].enabled = microphone;
+            config.audio.separate_tracks = separate_tracks;
+            let projection = config.storage_projection().expect("projects");
+            assert_eq!(projection.audio_tracks, clip_tracks);
+            assert_eq!(projection.audio_bps, u64::from(clip_tracks) * 192_000);
+            assert_eq!(projection.replay_audio_tracks, 5);
+            assert_eq!(projection.replay_audio_bps, 960_000);
+            assert_eq!(projection.replay.total_bytes, 127_200_000);
+            assert_eq!(
+                projection.sizes[1],
+                (16_000_000 + projection.audio_bps) * 60 / 8
+            );
+        }
     }
 
     #[test]

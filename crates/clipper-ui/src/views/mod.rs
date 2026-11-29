@@ -273,6 +273,9 @@ pub struct ClipperWindow {
     /// Animates `meters` while the mixer is visible and a meter moves.
     meter_ticker: Option<Task<()>>,
     audio_sources: Vec<clipper_core::recording::AudioSourceState>,
+    /// The separate-tracks setting a manual recording or the audio test was
+    /// started with (those keep their track layout until they end).
+    audio_fixed_separate: Option<bool>,
     /// Add Source popup step; `None` is closed.
     audio_add: Option<audio::AddStep>,
     audio_add_focus: FocusHandle,
@@ -589,6 +592,7 @@ impl ClipperWindow {
             meters: Default::default(),
             meter_ticker: None,
             audio_sources: Vec::new(),
+            audio_fixed_separate: None,
             audio_add: None,
             audio_add_focus: cx.focus_handle(),
             audio_add_note: None,

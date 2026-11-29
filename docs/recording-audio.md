@@ -56,12 +56,22 @@ Every requested source gets an `AudioSources` status: `Capturing`,
 display captured for Game, more than four sources).
 
 While instant replay runs, source changes (add, remove, enable, disable,
-another device or application) are applied live through
-`RecorderCommand::SetAudioSources`: only the affected capture streams start or
-stop; video, encoder and replay buffer continue. The encoder's audio tracks are
-fixed per session, so a source added live is recorded in the mix and gets its
-own isolated track with the next session. A manual recording keeps its sources
-until it ends.
+another device or application) and the separate-tracks setting are applied live
+through `RecorderCommand::SetAudioSources` (both separate-tracks toggles in the
+UI send it): only the affected capture streams start or stop; video, encoder
+and replay buffer continue, and so does a replay that started without any
+source. A replay always encodes the mix plus four reserve tracks; with
+separate tracks on, every running source owns one of the four (the slot it owned
+last if free, else a never used one, else the one released longest ago), and the
+saved clip contains only the tracks that were used during it, named after
+their sources (a track used by several sources in turn is named
+"A / B"). A clip made while no source was planned has no audio track at all.
+A manual recording or audio test keeps its sources and track layout until it
+ends (the mix plus one track per planned source; a source added during a
+recording is not applied). The UI says so ("Applies to the next recording.").
+`AudioSourceStatus::Capturing { track }` is the reserve slot the source owns now,
+counted from 1; it is not the track number in a saved clip, because unused
+tracks are left out and the others renumbered.
 
 ## Capability fallback
 
@@ -73,9 +83,13 @@ so tracks are never silently missing and never collapsed: the encoder's track
 count and labels are derived from the planned tracks (`AudioPlan`), and the
 capture engine refuses a hand-made plan that needs process loopback.
 `clipper_recorder::planned_audio_tracks(&options)` returns the track count a
-session is expected to encode on this machine (a Game source is assumed to
-resolve), for storage estimates; `RecordingAudioOptions::encoded_track_count()`
-stays the platform-neutral upper bound.
+saved clip or manual recording is expected to contain on this machine (a Game
+source is assumed to resolve), for storage estimates;
+`RecordingAudioOptions::encoded_track_count()` stays the platform-neutral upper
+bound. The replay buffer always holds `REPLAY_AUDIO_TRACKS` (5) tracks, which
+the buffer estimate (`StorageProjection::replay`, `replay_audio_bps`) counts:
+5 x 192 kbps instead of the 3 x 192 kbps of the default sources (+384 kbps,
+about +2.9 MB per minute of buffer, +23 MB per 5 min).
 
 ## Recording and replay do not overlap
 
