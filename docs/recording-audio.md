@@ -43,7 +43,10 @@ the mix never holds a signal twice:
   `docs/quality/audio-routing-live-sources.md`.
 - Microphones: one track per distinct device. A device chosen explicitly that
   is also the Windows default counts as the default when a source follows the
-  default, and is reported as a duplicate.
+  default, and is reported as a duplicate. Of the two, the one that comes first
+  in the list keeps the stream. A replay follows a change of the default while
+  it runs (the later one stops or starts, nothing else restarts); a manual
+  recording keeps the devices it started with.
 - Known residue: an application started by another selected application (an
   Application source on a launcher that parents the game) is inside both
   trees. While the excluded application is not running, the desktop track is
@@ -142,7 +145,10 @@ Windows default. Stable endpoint IDs, enable flags, gains and isolated-track
 preferences persist in per-user TOML. Missing explicit devices fail startup;
 there is no silent fallback to a different microphone. Device refresh happens
 on menu opening or the refresh action, off the UI thread. Defaults follow OS
-endpoint changes through the existing WASAPI notification implementation.
+endpoint changes: a source that follows the default switches its own stream, and an
+instant replay also replans when the default moves to or away from a device that
+is chosen explicitly too (a watcher thread of the session, replay only; see
+`docs/quality/audio-routing-live-sources.md`).
 
 Live peaks update at most 10 times per second while recording/testing. Each
 source has an explicit 30-second PCM WAV diagnostic with an early stop action.
