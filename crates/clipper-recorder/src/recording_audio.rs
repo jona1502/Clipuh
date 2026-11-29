@@ -17,6 +17,17 @@
 //! changes are live ([`RecordingAudio::set_gain`],
 //! [`RecordingAudio::set_noise_gate`]).
 //!
+//! A replay also follows the Windows default devices
+//! ([`RecordingAudio::follow_default_devices`]): a source that follows the
+//! default switches its own stream, but a device chosen explicitly that is also
+//! the default is the same signal ([`alias_default_devices`]), so the plan
+//! changes when the default moves to or away from it. A watcher thread of the
+//! session (`clipper_audio::windows::DefaultDeviceWatcher`, replay only,
+//! [`watch_default_devices`]) reports the newest default ids; the session
+//! replans only when they change what is captured and never enumerates devices
+//! on the recorder thread. A manual recording or audio test has no watcher and
+//! keeps the devices it started with.
+//!
 //! Devices are handled strictly only where nothing has been recorded yet: a
 //! manual recording or audio test refuses to start when a selected device (also
 //! the output device of a desktop remainder) is missing. A replay start is
@@ -31,11 +42,14 @@
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use clipper_audio::live::{LiveRouting, LiveTrack};
+pub use clipper_audio::defaults::DefaultDevices;
+use clipper_audio::defaults::DefaultsFeed;
+use clipper_audio::live::{LiveRouting, LiveTrack, TrackBackend};
 use clipper_audio::mixer::TimelineMixer;
 use clipper_audio::routing::{self, PlannedTrack, RoutingPlan};
 use clipper_audio::windows::{
-    AudioCapture, Finished, capabilities, executable_of_window, list_devices, qpc_now_ticks,
+    AudioCapture, DefaultDeviceWatcher, Finished, capabilities, executable_of_window, list_devices,
+    qpc_now_ticks, query_default_devices,
 };
 use clipper_audio::{
     AudioCapabilities, AudioConfig, AudioEvent, AudioSelection, DeviceFlow, MicrophoneChoice,
@@ -111,8 +125,10 @@ pub struct AudioPlan {
     /// The Windows default devices the plan was resolved against (see
     /// [`alias_default_devices`]); what a change of the defaults is compared
     /// with.
-    #[allow(dead_code)] // read by the default-device watcher (see `defaults`)
     defaults: DefaultDevices,
+    /// When `defaults` were queried. A value that was queried earlier is never
+    /// applied over it ([`clipper_audio::defaults::DefaultsUpdate`]).
+    defaults_at: Instant,
 }
 
 /// Resolves mixer sources to capture requests. `window` is the HWND of the
@@ -173,60 +189,48 @@ pub fn resolve_selection(
     (selection, skipped)
 }
 
-/// Endpoint ids of the current Windows default devices.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DefaultDevices {
-    pub render: Option<String>,
-    pub capture: Option<String>,
-}
-
-impl DefaultDevices {
-    fn query() -> Self {
-        let default_of = |flow| {
-            list_devices(flow)
-                .ok()
-                .and_then(|devices| devices.into_iter().find(|d| d.is_default))
-                .map(|d| d.id)
-        };
-        Self {
-            render: default_of(DeviceFlow::Render),
-            capture: default_of(DeviceFlow::Capture),
+/// A device chosen explicitly that is also the Windows default is the same
+/// signal as a source following the default, so routing must see them as the
+/// same source and record the device once ([`routing::plan`] keeps the first
+/// of equal sources and reports the rest as duplicates).
+///
+/// Of all sources that stand for the default device (the ones following it
+/// and the ones that chose it explicitly), the first one in the list keeps
+/// its own form and every later one is made equal to it. So the first one
+/// owns the stream, and the list order alone decides that: when the default
+/// moves to or away from an explicitly chosen device, the first source's
+/// track is identical before and after ([`routing::diff`] keeps it running,
+/// in its slot) and only the later one stops or starts. An explicit device
+/// that comes first stays pinned to its device; a follower that comes first
+/// keeps following. Without a known default (`None`) nothing is aliased.
+fn alias_default_devices(selection: &mut AudioSelection, defaults: &DefaultDevices) {
+    if let Some(default) = &defaults.render {
+        let mut first: Option<Option<String>> = None;
+        for source in &mut selection.sources {
+            if let SourceRequestKind::Desktop { device } = &mut source.kind
+                && device.as_ref().is_none_or(|id| id == default)
+            {
+                match &first {
+                    None => first = Some(device.clone()),
+                    Some(form) => device.clone_from(form),
+                }
+            }
         }
     }
-}
-
-/// A device chosen explicitly that is also the Windows default is the same
-/// signal as a source following the default. When both are selected the
-/// explicit one becomes "default" too, so routing reports it as a duplicate
-/// instead of recording (and mixing) the device twice.
-fn alias_default_devices(selection: &mut AudioSelection, defaults: &DefaultDevices) {
-    let follows_default_render = selection
-        .sources
-        .iter()
-        .any(|s| matches!(&s.kind, SourceRequestKind::Desktop { device: None }));
-    let follows_default_capture = selection.sources.iter().any(|s| {
-        matches!(
-            &s.kind,
-            SourceRequestKind::Microphone(MicrophoneChoice::Default)
-        )
-    });
-    for source in &mut selection.sources {
-        match &mut source.kind {
-            SourceRequestKind::Desktop { device } if follows_default_render => {
-                if device.is_some() && *device == defaults.render {
-                    *device = None;
+    if let Some(default) = &defaults.capture {
+        let mut first: Option<MicrophoneChoice> = None;
+        for source in &mut selection.sources {
+            if let SourceRequestKind::Microphone(choice) = &mut source.kind
+                && match &*choice {
+                    MicrophoneChoice::Default => true,
+                    MicrophoneChoice::Device(id) => id == default,
+                }
+            {
+                match &first {
+                    None => first = Some(choice.clone()),
+                    Some(form) => choice.clone_from(form),
                 }
             }
-            SourceRequestKind::Microphone(choice) if follows_default_capture => {
-                let is_default = matches!(
-                    &*choice,
-                    MicrophoneChoice::Device(id) if Some(id) == defaults.capture.as_ref()
-                );
-                if is_default {
-                    *choice = MicrophoneChoice::Default;
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -274,12 +278,14 @@ impl AudioPlan {
     /// Plans the audio of a session capturing `window` (`None`: a display
     /// or no capture).
     pub fn for_window(options: &RecordingAudioOptions, window: Option<u64>) -> Self {
+        // The one query of a session start (a replay then follows a watcher).
+        let defaults = query_default_devices();
         Self::build(
             options,
             window,
             executable_of_window,
             capabilities(),
-            &DefaultDevices::query(),
+            &defaults,
         )
     }
 
@@ -289,6 +295,18 @@ impl AudioPlan {
         exe_of: impl Fn(u64) -> Option<String>,
         caps: AudioCapabilities,
         defaults: &DefaultDevices,
+    ) -> Self {
+        Self::build_at(options, window, exe_of, caps, defaults, Instant::now())
+    }
+
+    /// [`Self::build`] with `defaults` that were queried at `defaults_at`.
+    fn build_at(
+        options: &RecordingAudioOptions,
+        window: Option<u64>,
+        exe_of: impl Fn(u64) -> Option<String>,
+        caps: AudioCapabilities,
+        defaults: &DefaultDevices,
+        defaults_at: Instant,
     ) -> Self {
         let (mut selection, mut skipped) = resolve_selection(options, window, exe_of);
         alias_default_devices(&mut selection, defaults);
@@ -305,19 +323,27 @@ impl AudioPlan {
             separate: options.separate_tracks,
             window,
             defaults: defaults.clone(),
+            defaults_at,
         }
     }
 
     /// The plan for changed `options` within the running session: same
-    /// captured window, resolved against `defaults`. Separate tracks follow
-    /// `options` (live in a replay; a manual recording is never replanned).
-    fn replan_with(&self, options: &RecordingAudioOptions, defaults: &DefaultDevices) -> Self {
-        Self::build(
+    /// captured window, resolved against `defaults` (queried at
+    /// `defaults_at`). Separate tracks follow `options` (live in a replay; a
+    /// manual recording is never replanned).
+    fn replan_with(
+        &self,
+        options: &RecordingAudioOptions,
+        defaults: &DefaultDevices,
+        defaults_at: Instant,
+    ) -> Self {
+        Self::build_at(
             options,
             self.window,
             executable_of_window,
             capabilities(),
             defaults,
+            defaults_at,
         )
     }
 
@@ -331,10 +357,21 @@ impl AudioPlan {
         }
     }
 
+    /// Whether `other` captures exactly what this plan does: the same tracks
+    /// and the same refused sources.
+    fn same_routing(&self, other: &Self) -> bool {
+        self.routing == other.routing && self.skipped == other.skipped
+    }
+
     /// The Windows default devices this plan was resolved against.
-    #[allow(dead_code)] // for the default-device watcher: replan when they differ
     pub fn defaults(&self) -> &DefaultDevices {
         &self.defaults
+    }
+
+    /// Remembers newer default devices that do not change what is captured.
+    fn adopt_defaults(&mut self, defaults: DefaultDevices, at: Instant) {
+        self.defaults = defaults;
+        self.defaults_at = at;
     }
 
     /// Audio tracks of a manual recording's encoder: the mix plus, when
@@ -655,6 +692,30 @@ pub struct RecordingAudio {
     /// recording once it has started (see [`Self::set_tolerant`]).
     tolerant: bool,
     changed: bool,
+    /// Changes of the Windows default devices (an instant replay only; a
+    /// manual recording and the audio test have none and never watch). The
+    /// feed is dropped, and its watcher thread joined, with the session.
+    defaults_feed: Option<Box<dyn DefaultsFeed>>,
+    /// Generation of the last value taken from `defaults_feed`.
+    seen_defaults: u64,
+    /// Capture backend of the unit tests, in place of the real engine (which
+    /// would open real devices for a source that follows a default).
+    #[cfg(test)]
+    test_backend: Option<Box<dyn TrackBackend>>,
+}
+
+/// Starts watching the Windows default devices for an instant replay. The
+/// watcher wakes the session through `wake` (never blocking) when they
+/// change. `None` when it cannot be created: the session then simply keeps
+/// the defaults it started with.
+pub fn watch_default_devices(wake: SyncSender<()>) -> Option<Box<dyn DefaultsFeed>> {
+    match DefaultDeviceWatcher::start(wake) {
+        Ok(watcher) => Some(Box::new(watcher)),
+        Err(error) => {
+            log::warn!("default audio device watcher not started: {error}");
+            None
+        }
+    }
 }
 
 impl RecordingAudio {
@@ -686,7 +747,7 @@ impl RecordingAudio {
         if plan.routing.tracks.is_empty() {
             return Ok(None);
         }
-        Self::start_inner(plan, wake, tolerant, false).map(Some)
+        Self::start_inner(plan, wake, tolerant, false, None).map(Some)
     }
 
     /// Starts the audio of an instant replay: tolerant like [`Self::start`],
@@ -694,8 +755,16 @@ impl RecordingAudio {
     /// that captures nothing and renders silence into the mix and the four
     /// reserve tracks until [`Self::reconfigure`] adds a source. Sources own
     /// reserve slots while separate tracks are on.
-    pub fn start_replay(plan: AudioPlan, wake: SyncSender<()>) -> Result<Self, String> {
-        Self::start_inner(plan, wake, true, true)
+    ///
+    /// `defaults` reports changes of the Windows default devices (see
+    /// [`watch_default_devices`]); [`Self::follow_default_devices`] applies
+    /// them. The session owns it from here on, also when the start fails.
+    pub fn start_replay(
+        plan: AudioPlan,
+        wake: SyncSender<()>,
+        defaults: Option<Box<dyn DefaultsFeed>>,
+    ) -> Result<Self, String> {
+        Self::start_inner(plan, wake, true, true, defaults)
     }
 
     fn start_inner(
@@ -703,6 +772,7 @@ impl RecordingAudio {
         wake: SyncSender<()>,
         tolerant: bool,
         replay: bool,
+        defaults_feed: Option<Box<dyn DefaultsFeed>>,
     ) -> Result<Self, String> {
         if !tolerant {
             for planned in &plan.routing.tracks {
@@ -754,6 +824,10 @@ impl RecordingAudio {
             forgiven_dropped: 0,
             tolerant,
             changed: false,
+            defaults_feed,
+            seen_defaults: 0,
+            #[cfg(test)]
+            test_backend: None,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while this.tracks.iter().any(still_starting) {
@@ -851,20 +925,89 @@ impl RecordingAudio {
     /// Applies changed audio sources and the separate-tracks setting to the
     /// running session without touching video, the encoder or the replay
     /// buffer (see [`clipper_audio::live`]). Sources that cannot start are
-    /// reported `Failed`, never as capturing. Enumerates the Windows default
-    /// devices; [`Self::reconfigure_with`] takes them from the caller.
+    /// reported `Failed`, never as capturing. Resolved against the newest
+    /// default devices the watcher knows (or, without one or without a value
+    /// newer than the plan's, the ones the plan stands on): it never
+    /// enumerates devices on the recorder thread.
     pub fn reconfigure(&mut self, options: &RecordingAudioOptions) {
-        self.reconfigure_with(options, &DefaultDevices::query());
+        let (defaults, at) = self
+            .newer_defaults()
+            .unwrap_or_else(|| (self.plan.defaults.clone(), self.plan.defaults_at));
+        self.apply_options(options, &defaults, at);
     }
 
-    /// [`Self::reconfigure`] against the given default devices.
-    pub fn reconfigure_with(&mut self, options: &RecordingAudioOptions, defaults: &DefaultDevices) {
-        let next = self.plan.replan_with(options, defaults);
+    /// [`Self::reconfigure`] against the given default devices (taken as of
+    /// now). The tests' way to give a session the defaults of a machine.
+    #[cfg(test)]
+    fn reconfigure_with(&mut self, options: &RecordingAudioOptions, defaults: &DefaultDevices) {
+        self.apply_options(options, defaults, Instant::now());
+    }
+
+    fn apply_options(
+        &mut self,
+        options: &RecordingAudioOptions,
+        defaults: &DefaultDevices,
+        at: Instant,
+    ) {
+        let next = self.plan.replan_with(options, defaults, at);
+        self.apply_plan(next);
+    }
+
+    /// The newest default devices the feed published, when they are newer
+    /// than what the plan stands on. Consumes the feed's value: the caller
+    /// applies it.
+    fn newer_defaults(&mut self) -> Option<(DefaultDevices, Instant)> {
+        let update = self.defaults_feed.as_ref()?.poll(self.seen_defaults)?;
+        self.seen_defaults = update.generation;
+        let defaults = update.resolve_against(self.plan.defaults(), self.plan.defaults_at)?;
+        Some((defaults, update.at))
+    }
+
+    /// Follows a change of the Windows default devices: a replay replans only
+    /// when the new defaults change what is captured, with the options it
+    /// currently stands for (gain, gate, sources and the separate-tracks
+    /// setting as the commands left them), and applies the normal live
+    /// difference, so every other track keeps running without a gap. A source
+    /// that follows the default switches by itself and is not touched; if
+    /// nothing else changes, the new defaults are only remembered. Never
+    /// enumerates devices. Cheap (one atomic load) while nothing changed: call
+    /// it every step. A session without a feed does nothing.
+    ///
+    /// For a moment after the default moved, the same device can be recorded
+    /// twice (it moved to a device that is also chosen explicitly: the
+    /// following source has switched already, the duplicate stops with the
+    /// replan) or a device is missing (it moved away from an explicitly chosen
+    /// one: that one is only started by the replan). That lasts the watcher's
+    /// settling time (about 250 ms) plus at most one service step of the
+    /// session (`replay_session::WAKE_WAIT`, 30 ms).
+    pub fn follow_default_devices(&mut self) {
+        let Some((defaults, at)) = self.newer_defaults() else {
+            return;
+        };
+        let (options, _) = self.current();
+        let next = self.plan.replan_with(&options, &defaults, at);
+        if next.same_routing(&self.plan) {
+            self.plan.adopt_defaults(defaults, at);
+            return;
+        }
+        log::info!("the Windows default audio device changed; replanning the audio sources");
+        self.apply_plan(next);
+    }
+
+    /// Starts and stops what `next` differs in and makes it the plan.
+    fn apply_plan(&mut self, next: AudioPlan) {
         let gain_of = |source: u32| f32::from(next.gain_percent(source)) / 100.0;
+        #[cfg(test)]
+        let backend: &mut dyn TrackBackend = match self.test_backend.as_mut() {
+            Some(backend) => backend.as_mut(),
+            None => &mut self.capture,
+        };
+        #[cfg(not(test))]
+        let backend: &mut dyn TrackBackend = &mut self.capture;
         let change = self.live.update(
             &next.routing,
             next.separate,
-            &mut self.capture,
+            backend,
             &mut self.mixer,
             gain_of,
             // A device that is not there yet waits like one at session start.
@@ -932,7 +1075,6 @@ impl RecordingAudio {
     /// their current gain and gate, separate tracks) and the default devices
     /// it was last planned against. A replan after a change of the defaults
     /// starts from these, or from the worker's stored replay options.
-    #[allow(dead_code)] // for the default-device watcher
     pub fn current(&self) -> (RecordingAudioOptions, &DefaultDevices) {
         (self.plan.options(), self.plan.defaults())
     }
@@ -1714,6 +1856,151 @@ mod tests {
         );
     }
 
+    // ---- a change of the Windows default devices ------------------------------
+
+    fn defaults(render: Option<&str>, capture: Option<&str>) -> DefaultDevices {
+        DefaultDevices {
+            render: render.map(str::to_owned),
+            capture: capture.map(str::to_owned),
+        }
+    }
+
+    /// What a replan after the defaults changed from `from` to `to` does to
+    /// the running tracks: the sources whose track stops and those whose track
+    /// starts, from the real `routing::diff`.
+    fn default_change(
+        sources: &[RecordingAudioSource],
+        from: &DefaultDevices,
+        to: &DefaultDevices,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let before = plan_for(sources.to_vec(), MODERN, from);
+        let after = plan_for(sources.to_vec(), MODERN, to);
+        let diff = routing::diff(&before.routing.tracks, &after.routing);
+        (
+            diff.remove
+                .iter()
+                .map(|i| before.routing.tracks[*i].source)
+                .collect(),
+            diff.add.iter().map(|t| t.source).collect(),
+        )
+    }
+
+    /// Both orders of "follows the default" (source 10) and "explicit X"
+    /// (source 20), for render and capture. The first of the two in the list
+    /// keeps the stream, in whatever form it has, whichever way the default
+    /// moves: only the other one stops (default moves to X) or starts
+    /// (default moves away from X). Neither is ever restarted for the other.
+    #[test]
+    fn the_first_source_in_the_list_keeps_its_stream_when_the_default_moves() {
+        type Make = fn(Option<&str>) -> AudioSourceTarget;
+        let render: Make = |device| AudioSourceTarget::Desktop(device.map(str::to_owned));
+        let capture: Make = |device| AudioSourceTarget::Microphone(device.map(str::to_owned));
+        let default_of: [fn(&str) -> DefaultDevices; 2] = [
+            |id| defaults(Some(id), Some("cap-other")),
+            |id| defaults(Some("render-other"), Some(id)),
+        ];
+        for (make, default_of) in [render, capture].into_iter().zip(default_of) {
+            let follower = source(10, make(None));
+            let explicit = source(20, make(Some("x")));
+            let (on_x, on_y, on_z) = (default_of("x"), default_of("y"), default_of("z"));
+            // The follower first: it keeps its stream; X is the duplicate
+            // exactly while the default is X.
+            let list = [follower.clone(), explicit.clone()];
+            assert_eq!(default_change(&list, &on_y, &on_x), (vec![20], vec![]));
+            assert_eq!(default_change(&list, &on_x, &on_y), (vec![], vec![20]));
+            // The explicit device first: it keeps its stream (pinned, never
+            // turned into "follows the default" and back); the follower is
+            // the duplicate while the default is X.
+            let list = [explicit.clone(), follower.clone()];
+            assert_eq!(default_change(&list, &on_y, &on_x), (vec![10], vec![]));
+            assert_eq!(default_change(&list, &on_x, &on_y), (vec![], vec![10]));
+            // A default that moves between two other devices changes nothing.
+            for list in [
+                [follower.clone(), explicit.clone()],
+                [explicit.clone(), follower.clone()],
+            ] {
+                assert_eq!(default_change(&list, &on_y, &on_z), (vec![], vec![]));
+            }
+        }
+    }
+
+    /// The kept source's stream and slot are the same in every state; the
+    /// explicit device stays pinned to its device.
+    #[test]
+    fn a_pinned_device_stays_pinned_when_it_is_also_the_default() {
+        let list = vec![
+            source(20, AudioSourceTarget::Desktop(Some("x".into()))),
+            source(10, AudioSourceTarget::Desktop(None)),
+        ];
+        let pinned = clipper_audio::routing::StreamPlan::EndpointLoopback(Some("x".into()));
+        for on in [Some("x"), Some("y"), None] {
+            let plan = plan_for(list.clone(), MODERN, &defaults(on, None));
+            assert_eq!(plan.routing.tracks[0].source, 20, "default {on:?}");
+            assert_eq!(plan.routing.tracks[0].stream, pinned, "default {on:?}");
+        }
+        let on_x = plan_for(list.clone(), MODERN, &defaults(Some("x"), None));
+        assert_eq!(on_x.routing.tracks.len(), 1);
+        assert!(matches!(
+            status_of(&on_x, 10),
+            AudioSourceStatus::Skipped(_)
+        ));
+        let on_y = plan_for(list, MODERN, &defaults(Some("y"), None));
+        assert_eq!(on_y.routing.tracks.len(), 2);
+    }
+
+    /// With a separated application the desktops share one remainder owned by
+    /// the first desktop source (routing), so a default that moves never
+    /// changes the plan, whatever the order.
+    #[test]
+    fn with_a_separated_app_the_default_moving_changes_nothing() {
+        let app = source(1, AudioSourceTarget::Application("a.exe".into()));
+        let follower = source(10, AudioSourceTarget::Desktop(None));
+        let explicit = source(20, AudioSourceTarget::Desktop(Some("x".into())));
+        let mic_follower = source(11, AudioSourceTarget::Microphone(None));
+        let mic_explicit = source(21, AudioSourceTarget::Microphone(Some("m".into())));
+        let positions = [
+            vec![app.clone(), follower.clone(), explicit.clone()],
+            vec![app.clone(), explicit.clone(), follower.clone()],
+            vec![follower.clone(), app.clone(), explicit.clone()],
+            vec![explicit.clone(), app.clone(), follower.clone()],
+        ];
+        for list in positions {
+            for (from, to) in [
+                (defaults(Some("y"), None), defaults(Some("x"), None)),
+                (defaults(Some("x"), None), defaults(Some("y"), None)),
+            ] {
+                assert_eq!(default_change(&list, &from, &to), (vec![], vec![]));
+                let plan = plan_for(list.clone(), MODERN, &from);
+                let next = plan_for(list.clone(), MODERN, &to);
+                assert!(plan.same_routing(&next), "{list:?}");
+            }
+        }
+        // Microphones are not merged by applications: their rules are the
+        // plain ones, unaffected by a separated app.
+        assert_eq!(
+            default_change(
+                &[app, mic_explicit, mic_follower],
+                &defaults(None, Some("other")),
+                &defaults(None, Some("m")),
+            ),
+            (vec![11], vec![])
+        );
+    }
+
+    /// A source that follows the default is never restarted by a replan of the
+    /// default: its plan does not mention the device.
+    #[test]
+    fn a_following_source_is_never_part_of_a_default_change() {
+        for list in [
+            vec![source(10, AudioSourceTarget::Desktop(None))],
+            vec![source(11, AudioSourceTarget::Microphone(None))],
+        ] {
+            let from = plan_for(list.clone(), MODERN, &defaults(Some("a"), Some("b")));
+            let to = plan_for(list, MODERN, &defaults(Some("c"), Some("d")));
+            assert!(from.same_routing(&to));
+        }
+    }
+
     #[test]
     fn planned_tracks_follow_capabilities_and_stay_below_the_upper_bound() {
         let opts = options(vec![
@@ -2274,7 +2561,7 @@ mod tests {
     fn start_replay(options: &RecordingAudioOptions) -> RecordingAudio {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let plan = AudioPlan::for_session(options, None);
-        RecordingAudio::start_replay(plan, wake).expect("a replay audio session starts")
+        RecordingAudio::start_replay(plan, wake, None).expect("a replay audio session starts")
     }
 
     fn slots_of(audio: &RecordingAudio, ids: &[u32]) -> Vec<Option<usize>> {
@@ -2653,5 +2940,408 @@ mod tests {
         assert!(sink.0.iter().all(|(track, _, _)| *track < 5));
         assert_eq!(audio.glitched_frames(), 0);
         assert!(audio.states().is_empty());
+    }
+
+    // ---- following the default devices (fake feed, fake capture backend) -----
+
+    use clipper_audio::defaults::{DefaultsUpdate, KnownDefault, KnownDefaults};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// What a fake feed holds: the latest value, and how often it was dropped.
+    #[derive(Default)]
+    struct FeedState {
+        value: Mutex<Option<DefaultsUpdate>>,
+        dropped: AtomicUsize,
+    }
+
+    impl FeedState {
+        /// Publishes a value that was queried at `at`.
+        fn publish_at(&self, render: KnownDefault, capture: KnownDefault, at: Instant) {
+            let mut value = self.value.lock().unwrap();
+            let generation = value.as_ref().map_or(0, |update| update.generation) + 1;
+            *value = Some(DefaultsUpdate {
+                generation,
+                at,
+                known: KnownDefaults { render, capture },
+            });
+        }
+
+        /// A value newer than everything the session has seen.
+        fn publish(&self, render: Option<&str>, capture: Option<&str>) {
+            let generation = self
+                .value
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |update| update.generation);
+            let at = Instant::now() + Duration::from_secs(60 * (generation + 1));
+            self.publish_at(
+                Some(render.map(str::to_owned)),
+                Some(capture.map(str::to_owned)),
+                at,
+            );
+        }
+    }
+
+    struct FakeFeed(Arc<FeedState>);
+
+    impl DefaultsFeed for FakeFeed {
+        fn poll(&self, after: u64) -> Option<DefaultsUpdate> {
+            self.0
+                .value
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|update| update.generation > after)
+        }
+    }
+
+    impl Drop for FakeFeed {
+        fn drop(&mut self) {
+            self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Tracks the fake capture started (index, source) and stopped.
+    #[derive(Default)]
+    struct BackendLog {
+        started: Vec<(usize, u32)>,
+        stopped: Vec<usize>,
+    }
+
+    struct FakeBackend {
+        next: usize,
+        log: Arc<Mutex<BackendLog>>,
+    }
+
+    impl TrackBackend for FakeBackend {
+        fn add_track(
+            &mut self,
+            planned: &PlannedTrack,
+        ) -> Result<usize, clipper_audio::AudioError> {
+            let index = self.next;
+            self.next += 1;
+            self.log
+                .lock()
+                .unwrap()
+                .started
+                .push((index, planned.source));
+            Ok(index)
+        }
+
+        fn remove_track(&mut self, index: usize) -> bool {
+            self.log.lock().unwrap().stopped.push(index);
+            true
+        }
+    }
+
+    /// A replay session without any source whose capture is a fake (nothing
+    /// real is ever opened, whatever the sources follow) and whose default
+    /// devices come from a fake feed.
+    fn fake_replay(
+        render: Option<&str>,
+        capture: Option<&str>,
+    ) -> (RecordingAudio, Arc<Mutex<BackendLog>>, Arc<FeedState>) {
+        let feed = Arc::new(FeedState::default());
+        let log = Arc::new(Mutex::new(BackendLog::default()));
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let plan = AudioPlan::build(
+            &replay_options(Vec::new(), true),
+            None,
+            |_| None,
+            MODERN,
+            &defaults(render, capture),
+        );
+        let mut audio =
+            RecordingAudio::start_replay(plan, wake, Some(Box::new(FakeFeed(Arc::clone(&feed)))))
+                .unwrap();
+        audio.test_backend = Some(Box::new(FakeBackend {
+            next: 0,
+            log: Arc::clone(&log),
+        }));
+        audio.start_at(audio.origin());
+        (audio, log, feed)
+    }
+
+    fn desktop_source(id: u32, device: Option<&str>) -> RecordingAudioSource {
+        source(id, AudioSourceTarget::Desktop(device.map(str::to_owned)))
+    }
+
+    /// The default moves to a device that is also chosen explicitly and away
+    /// again. The source that follows (first in the list) is never touched:
+    /// same capture index, same slot, same timeline owner. Only the duplicate
+    /// stops, and returns to its former slot. Gain, gate, the sources and the
+    /// separate-tracks setting as the commands left them are what the replan
+    /// starts from.
+    #[test]
+    fn a_default_that_moves_stops_and_starts_only_the_duplicate() {
+        let (mut audio, log, feed) = fake_replay(Some("y"), None);
+        let gate = NoiseGateSettings {
+            enabled: true,
+            ..NoiseGateSettings::default()
+        };
+        let mut follower = desktop_source(10, None);
+        follower.gain_percent = 60;
+        let explicit = desktop_source(20, Some("x"));
+        audio.reconfigure_with(
+            &replay_options(vec![follower, explicit.clone()], true),
+            &defaults(Some("y"), None),
+        );
+        // Commands after the plan was made: gain, gate and a toggle.
+        assert!(audio.set_gain(10, 150));
+        audio.set_noise_gate(10, gate);
+        let mut options = audio.plan.options();
+        options.separate_tracks = false;
+        audio.reconfigure_with(&options, &defaults(Some("y"), None));
+        options.separate_tracks = true;
+        audio.reconfigure_with(&options, &defaults(Some("y"), None));
+        let kept = audio.plan.options();
+        assert_eq!(kept.sources[0].gain_percent, 150);
+        assert_eq!(kept.sources[0].noise_gate, gate);
+        let (follower_index, explicit_index) = (audio.tracks[0].index, audio.tracks[1].index);
+        assert_eq!(slots_of(&audio, &[10, 20]), [Some(0), Some(1)]);
+        let started = log.lock().unwrap().started.clone();
+        assert_eq!(started.len(), 2);
+        render_to(&mut audio, 5 * SECOND);
+
+        // The default moves to the explicit device.
+        feed.publish(Some("x"), None);
+        audio.follow_default_devices();
+        assert_eq!(log.lock().unwrap().stopped, [explicit_index]);
+        assert_eq!(log.lock().unwrap().started, started, "nothing was started");
+        assert_eq!(audio.tracks.len(), 1);
+        assert_eq!(audio.tracks[0].index, follower_index, "kept running");
+        assert_eq!(audio.tracks[0].gain, 1.5, "gain kept");
+        assert_eq!(audio.plan.options(), kept, "every option kept");
+        assert_eq!(audio.plan.defaults().render.as_deref(), Some("x"));
+        assert_eq!(slots_of(&audio, &[10, 20]), [Some(0), None]);
+        render_to(&mut audio, 10 * SECOND);
+        render_to(&mut audio, 11 * SECOND);
+        assert_eq!(
+            track_use(&audio, 2, 7 * SECOND, 9 * SECOND),
+            named("Desktop (full mix)")
+        );
+        assert_eq!(
+            track_use(&audio, 3, 7 * SECOND, 9 * SECOND),
+            clipper_replay::TrackUse::Unused,
+            "the duplicate's slot is released"
+        );
+        assert_eq!(
+            track_use(&audio, 3, 2 * SECOND, 4 * SECOND),
+            named("Desktop (full mix)"),
+            "and was used before"
+        );
+
+        // The default moves away again: the explicit device returns, in its
+        // former slot, the follower keeps running.
+        feed.publish(Some("y"), None);
+        audio.follow_default_devices();
+        assert_eq!(audio.tracks.len(), 2);
+        assert_eq!(audio.tracks[0].index, follower_index);
+        assert_ne!(audio.tracks[1].index, explicit_index, "a new stream");
+        assert_eq!(
+            log.lock().unwrap().stopped,
+            [explicit_index],
+            "no other stop"
+        );
+        assert_eq!(slots_of(&audio, &[10, 20]), [Some(0), Some(1)]);
+        assert_eq!(audio.plan.options(), kept);
+        assert_eq!(audio.tracks[0].gain, 1.5);
+    }
+
+    /// With the explicit device first it keeps its (pinned) stream and the
+    /// follower is the one that stops and starts.
+    #[test]
+    fn an_explicit_device_that_comes_first_is_never_restarted() {
+        let (mut audio, log, feed) = fake_replay(Some("y"), None);
+        audio.reconfigure_with(
+            &replay_options(
+                vec![desktop_source(20, Some("x")), desktop_source(10, None)],
+                true,
+            ),
+            &defaults(Some("y"), None),
+        );
+        let explicit_index = audio.tracks[0].index;
+        let follower_index = audio.tracks[1].index;
+        feed.publish(Some("x"), None);
+        audio.follow_default_devices();
+        assert_eq!(log.lock().unwrap().stopped, [follower_index]);
+        assert_eq!(audio.tracks.len(), 1);
+        assert_eq!(audio.tracks[0].index, explicit_index);
+        assert_eq!(slots_of(&audio, &[20, 10]), [Some(0), None]);
+        feed.publish(Some("y"), None);
+        audio.follow_default_devices();
+        assert_eq!(audio.tracks[0].index, explicit_index, "never restarted");
+        assert_eq!(audio.tracks.len(), 2);
+        assert_eq!(log.lock().unwrap().stopped, [follower_index]);
+        assert_eq!(slots_of(&audio, &[20, 10]), [Some(0), Some(1)]);
+    }
+
+    /// A change that leaves the plan as it is (a source that follows the
+    /// default switches by itself) only remembers the new defaults: no track
+    /// is stopped or started, nothing is reported.
+    #[test]
+    fn a_default_change_that_does_not_change_the_plan_is_only_remembered() {
+        let (mut audio, log, feed) = fake_replay(Some("y"), Some("m1"));
+        audio.reconfigure_with(
+            &replay_options(
+                vec![
+                    desktop_source(10, None),
+                    source(11, AudioSourceTarget::Microphone(None)),
+                ],
+                true,
+            ),
+            &defaults(Some("y"), Some("m1")),
+        );
+        let indexes: Vec<usize> = audio.tracks.iter().map(|t| t.index).collect();
+        let started = log.lock().unwrap().started.clone();
+        audio.take_changed_states();
+        feed.publish(Some("z"), Some("m2"));
+        audio.follow_default_devices();
+        assert_eq!(
+            audio.tracks.iter().map(|t| t.index).collect::<Vec<_>>(),
+            indexes
+        );
+        assert_eq!(log.lock().unwrap().started, started);
+        assert!(log.lock().unwrap().stopped.is_empty());
+        assert!(audio.take_changed_states().is_none(), "nothing to report");
+        assert_eq!(audio.plan.defaults(), &defaults(Some("z"), Some("m2")));
+        // The same value again is not a change.
+        audio.follow_default_devices();
+        assert!(log.lock().unwrap().stopped.is_empty());
+    }
+
+    /// A value that was queried before the plan's defaults never replaces
+    /// them, and a flow the feed does not know keeps the plan's value.
+    #[test]
+    fn an_older_default_is_ignored_and_an_unknown_flow_keeps_its_value() {
+        let (mut audio, log, feed) = fake_replay(Some("y"), Some("m"));
+        audio.reconfigure_with(
+            &replay_options(
+                vec![desktop_source(10, None), desktop_source(20, Some("x"))],
+                true,
+            ),
+            &defaults(Some("y"), Some("m")),
+        );
+        // Queried before the plan's defaults (which are "now").
+        let past = Instant::now() - Duration::from_secs(5);
+        feed.publish_at(Some(Some("x".into())), None, past);
+        audio.follow_default_devices();
+        assert!(log.lock().unwrap().stopped.is_empty(), "older: not applied");
+        assert_eq!(audio.plan.defaults().render.as_deref(), Some("y"));
+        // Newer, but only the render flow is known.
+        feed.publish_at(
+            Some(Some("x".into())),
+            None,
+            Instant::now() + Duration::from_secs(60),
+        );
+        audio.follow_default_devices();
+        assert_eq!(log.lock().unwrap().stopped.len(), 1);
+        assert_eq!(audio.plan.defaults(), &defaults(Some("x"), Some("m")));
+        // A definite "no default device" is a value too: the duplicate returns.
+        feed.publish_at(
+            Some(None),
+            Some(Some("m".into())),
+            Instant::now() + Duration::from_secs(120),
+        );
+        audio.follow_default_devices();
+        assert_eq!(audio.plan.defaults().render, None);
+        assert_eq!(audio.tracks.len(), 2);
+    }
+
+    /// A source change right after the default moved (the new value is
+    /// published, the session has not polled it yet) is planned against the
+    /// new default: the duplicate is never started and then stopped, and the
+    /// later poll finds nothing to do. A source change while the new value is
+    /// not there yet is applied at once, and the value, once it comes, only
+    /// changes what it has to.
+    #[test]
+    fn a_source_change_during_a_default_change_is_neither_lost_nor_restarted() {
+        let (mut audio, log, feed) = fake_replay(Some("y"), None);
+        audio.reconfigure_with(
+            &replay_options(vec![desktop_source(10, None)], true),
+            &defaults(Some("y"), None),
+        );
+        let follower_index = audio.tracks[0].index;
+        let both = replay_options(
+            vec![desktop_source(10, None), desktop_source(20, Some("x"))],
+            true,
+        );
+
+        // Published, not yet followed.
+        feed.publish(Some("x"), None);
+        audio.reconfigure(&both);
+        assert_eq!(audio.tracks.len(), 1, "the duplicate is not even started");
+        assert_eq!(log.lock().unwrap().started.len(), 1);
+        assert!(log.lock().unwrap().stopped.is_empty());
+        assert_eq!(audio.plan.defaults().render.as_deref(), Some("x"));
+        audio.follow_default_devices();
+        assert!(log.lock().unwrap().stopped.is_empty(), "nothing left to do");
+        assert_eq!(audio.plan.options().sources.len(), 2, "the change is kept");
+
+        // The value is not there yet: the change applies at once ...
+        let (mut audio, log, feed) = fake_replay(Some("y"), None);
+        audio.reconfigure_with(
+            &replay_options(vec![desktop_source(10, None)], true),
+            &defaults(Some("y"), None),
+        );
+        audio.reconfigure(&both);
+        assert_eq!(audio.tracks.len(), 2);
+        let explicit_index = audio.tracks[1].index;
+        // ... and the value that follows stops only the duplicate.
+        feed.publish(Some("x"), None);
+        audio.follow_default_devices();
+        assert_eq!(log.lock().unwrap().stopped, [explicit_index]);
+        assert_eq!(audio.tracks.len(), 1);
+        assert_eq!(audio.tracks[0].index, follower_index);
+        assert_eq!(audio.plan.options().sources.len(), 2);
+    }
+
+    /// Without a value newer than the plan's, `reconfigure` stands on the
+    /// defaults of the plan (it never asks Windows).
+    #[test]
+    fn reconfigure_without_news_uses_the_defaults_of_the_plan() {
+        let (mut audio, log, _feed) = fake_replay(Some("x"), None);
+        audio.reconfigure(&replay_options(
+            vec![desktop_source(10, None), desktop_source(20, Some("x"))],
+            true,
+        ));
+        // Equal to the default of the plan, "x": the explicit device is the
+        // duplicate.
+        assert_eq!(log.lock().unwrap().started.len(), 1);
+        assert_eq!(audio.plan.defaults().render.as_deref(), Some("x"));
+    }
+
+    /// Manual recordings (and with them the audio test) never have a feed, so
+    /// no watcher is ever started for them: the only code that creates one is
+    /// the start of a replay session.
+    #[test]
+    fn a_manual_recording_has_no_default_device_watcher() {
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let plan = AudioPlan::for_session(&sources, None);
+        let mut audio = RecordingAudio::start(plan, wake, true).unwrap().unwrap();
+        assert!(audio.defaults_feed.is_none());
+        let before = audio.plan.options();
+        audio.follow_default_devices();
+        assert_eq!(audio.plan.options(), before);
+        // A replay that has no watcher (it could not be created) runs on the
+        // defaults it started with.
+        let mut replay = start_replay(&replay_options(Vec::new(), true));
+        assert!(replay.defaults_feed.is_none());
+        replay.follow_default_devices();
+    }
+
+    /// The feed, and with it the watcher thread, goes with the session.
+    #[test]
+    fn the_default_device_feed_is_released_with_the_session() {
+        let (audio, _log, feed) = fake_replay(None, None);
+        assert_eq!(feed.dropped.load(Ordering::SeqCst), 0);
+        drop(audio);
+        assert_eq!(feed.dropped.load(Ordering::SeqCst), 1);
     }
 }

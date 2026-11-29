@@ -30,13 +30,19 @@ use crate::logic::{
     Counters, Failure, FailureKind, OutputWatchdog, SlotTimeline, clock_shift, fit_output_size,
     repeat_lag_ticks, replay_status, replay_warning, valid_replay_duration,
 };
-use crate::recording_audio::{AudioPlan, AudioReporter, RecordingAudio, replay_labels};
+use crate::recording_audio::{
+    AudioPlan, AudioReporter, RecordingAudio, replay_labels, watch_default_devices,
+};
 use crate::track_log::prune_before;
 use crate::windows_worker::{encoder_message, round_up_even, signal_handler};
 
 /// Longest wait for a capture/audio wake. Short on purpose: on a static scene
 /// WGC is silent and the pump itself must keep the 60 fps timeline moving.
 pub const WAKE_WAIT: Duration = Duration::from_millis(30);
+// A change of the default audio devices wakes the session through its wake
+// channel, and is picked up by the next step in any case: this wait is what
+// bounds the delay if that wake is lost.
+const _: () = assert!(WAKE_WAIT.as_millis() <= 50);
 /// Real frames moved per service iteration (keeps audio and commands live).
 const MAX_FRAMES_PER_PUMP: usize = 4;
 /// Repeated frames submitted per service iteration.
@@ -190,7 +196,11 @@ impl ReplaySession {
 
         // Initialize expensive GPU/codec resources before audio starts,
         // otherwise hardware encoder discovery can overflow the audio rings.
-        let audio = RecordingAudio::start_replay(plan, wake_tx).map_err(other_failure)?;
+        // The watcher belongs to the audio session from here on (it is stopped
+        // and joined with it, whichever way the session ends). Without one the
+        // session keeps the defaults of the query the plan was made with.
+        let defaults = watch_default_devices(wake_tx.clone());
+        let audio = RecordingAudio::start_replay(plan, wake_tx, defaults).map_err(other_failure)?;
         let origin = audio.origin();
 
         let interval = clipper_core::pipeline::FramePacer::new(recording.fps).interval();
@@ -390,6 +400,9 @@ impl ReplaySession {
     /// One bounded service step: frames, repeated frames, audio, packets.
     pub fn pump(&mut self) -> Result<(), Failure> {
         self.skip_stall()?;
+        // Cheap while nothing changed; a changed default device replans the
+        // sources here, never in a callback and never on a query.
+        self.audio.follow_default_devices();
         let interval = self.pacer.interval();
         if self.video_start.is_none()
             && !self.encoder.has_frame()
