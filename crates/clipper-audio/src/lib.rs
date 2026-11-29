@@ -11,6 +11,7 @@
 //! module and the documented spots that need it.
 #![deny(unsafe_code)]
 
+pub mod defaults;
 pub mod desktop;
 pub mod gate;
 pub mod live;
@@ -30,4 +31,5 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub use defaults::DefaultDevices;
 pub use types::*;
