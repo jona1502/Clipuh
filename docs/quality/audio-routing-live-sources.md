@@ -70,16 +70,33 @@ processes from a loopback stream without a driver or virtual device.
 | Selection | Desktop track | Content |
 | --- | --- | --- |
 | Desktop only | endpoint loopback of the chosen device | full mix |
-| Desktop + 1 app (or Game) | process loopback EXCLUDE of that tree (system-wide) | everything except that app |
-| Desktop + 2+ apps | **composed**: one process loopback INCLUDE stream per other process with an audio session (system-wide), summed | everything except those apps, minus unseparable audio (below) |
+| Desktop + 1 app (or Game), app not running | endpoint loopback of the chosen device (250 ms poll) | full mix until the app starts |
+| Desktop + 1 app, one root process, no device selected | process loopback EXCLUDE of that tree (system-wide) | everything except that app |
+| Desktop + 1 app with 2+ root processes, or a device selected while it runs | **composed** (below) | everything except all instances of that app |
+| Desktop + 2+ apps | **composed**: one process loopback INCLUDE stream per other process with an audio session (on the chosen device), summed | everything except those apps, minus unseparable audio (below) |
 | No process loopback (older Windows) | full mix, apps skipped with a warning | unchanged |
 
-Composed desktop (`StreamPlan::DesktopComposite`, crates/clipper-audio/src/desktop.rs,
-crates/clipper-audio/src/windows/sessions.rs, `CompositeThread` in windows/engine.rs):
+An application source (`StreamPlan::ProcessInclude(Executable)`) captures every
+ROOT process of the executable (an instance without a same-executable
+instance above it), one INCLUDE stream each, at most `MAX_PARTS`; the rest is
+reported in the status. The desktop remainder leaves out the same set (all
+roots of all excluded executables). `StreamPlan::ProcessInclude(Pid)` stays a
+single stream.
 
-- Once a second the composite thread lists the audio sessions of every active
-  render endpoint (`IAudioSessionManager2::GetSessionEnumerator`,
-  `IAudioSessionControl2::GetProcessId`) and the process table (Toolhelp).
+Desktop remainder (`StreamPlan::DesktopRemainder { excluded, device }`,
+crates/clipper-audio/src/desktop.rs (`remainder_plan`), parts.rs (`PartsWorker`),
+windows/sessions.rs, `PartsThread` in windows/engine.rs):
+
+- A worker thread polls the process table once a second (250 ms while the
+  endpoint part captures), picks the parts with `desktop::remainder_plan`,
+  and stops AND joins the old parts before starting new ones, so nothing is
+  recorded twice across a mode switch. It joins on its own thread, never on
+  the recorder's.
+- In composed mode it lists the audio sessions
+  (`IAudioSessionManager2::GetSessionEnumerator`,
+  `IAudioSessionControl2::GetProcessId`) of the selected device only (every
+  active render endpoint without a selection); a device that is not active
+  gives "lost", never the sessions of another device.
 - `desktop::compose` picks the processes to include:
   - skipped: any process inside an excluded tree (itself or an ancestor
     matches an excluded executable, case-insensitive, or pid);
@@ -93,6 +110,12 @@ crates/clipper-audio/src/windows/sessions.rs, `CompositeThread` in windows/engin
   Nothing is subtracted.
 - Unseparable applications are shown on the Desktop row
   ("Not in desktop audio (would duplicate a separated app): ...") and logged.
+- A composed desktop nobody plays through is quiet and capturing, not lost.
+  A selected device that is missing is lost and latched as a device loss; an
+  application that exits is never.
+- A part never captures a reused pid: before activating, the process behind
+  the id is checked (through a handle that stays open, so the id cannot be
+  reused in between) to still be the planned executable and the same process.
 
 Why not the alternatives:
 
@@ -110,19 +133,23 @@ Why not the alternatives:
   Discord, often `explorer.exe` when the app was started from the shell and
   explorer itself plays sounds). It is reported, not recorded twice.
 - A process that opens its first audio session joins the desktop track
-  within about 1 s plus activation time (polling interval of the session
-  list; `COMPOSE_INTERVAL_MS`). Sessions are listed even while silent, so an
-  app that already has a session is captured before it plays.
+  within about 1 s plus activation time (polling interval of the worker;
+  `Timing::DEFAULT`). Sessions are listed even while silent, so an
+  app that already has a session is captured before it plays. Likewise a new
+  instance of a separated app can be in both its own track and the desktop
+  track, or in neither, until the remainder's next poll (1 s; 250 ms while it
+  captures the endpoint).
 - Assumption to verify on hardware: Windows resolves "process tree" for
   process loopback from the same parent pids Toolhelp reports. If Windows
   treated a process differently, a part could contain an excluded app.
-- Process loopback is system-wide: the composed (and the single-exclusion)
-  desktop track ignores the chosen output device. Unchanged behavior for the
-  single-exclusion case.
-- Costs: one extra WASAPI process-loopback client and thread per included
+- Process loopback cannot be limited to a device: with a selected output
+  device the remainder is composed from the processes that have a session on
+  THAT device, but a process that plays on several devices is captured from
+  all of them.
+- Costs: one extra WASAPI process-loopback client and thread per captured
   process (typically a handful), 768 KiB mixer ring + 500 ms capture ring per
-  part, and one session/process enumeration per second. Only paid when two or
-  more apps are separated; the other routing shapes are unchanged.
+  part, and one process table snapshot per poll (one session enumeration per
+  poll in composed mode). The other routing shapes are unchanged.
 
 ## 5. Live audio source changes (Bug 2)
 
@@ -167,7 +194,7 @@ UI row change (toggle, add, remove, device/application choice)
 - Track indexes are unique per capture and never reused; events and packets
   of removed tracks are ignored (generation-safe).
 - After `stop`/`stop_and_drain`, `add_track` refuses (TEST L/U). Dropping the
-  capture joins every worker, including retiring ones and composite parts.
+  capture joins every worker, including retiring ones and the parts of multi-stream tracks.
 - All channels are bounded (part hand-over channel `2 * MAX_PARTS`, events
   `event_capacity`, rings `ring_ms`).
 
@@ -177,7 +204,7 @@ UI row change (toggle, add, remove, device/application choice)
   source contributes from its first packet's QPC position; nothing earlier is
   synthesized; the mix timeline is not reset or shifted (TEST P/Q/T).
 - A removed source's already captured tail is rendered, then the source is
-  dropped (`retire_source`); a finished composite part likewise
+  dropped (`retire_source`); a finished part likewise
   (`retire_input`).
 - Gain ramps, noise gates, dB mapping, the soft limiter and the Combined/Mix
   stream are unchanged; `TimelineMixer::new` keeps its exact behavior (all
