@@ -11,6 +11,8 @@
 //! - [`ram`], [`hybrid`]: RAM tier, spill coordination and snapshots.
 //! - [`disk`]: rotating SSD segments, cleanup, free-space checks.
 //! - [`h264`], [`plan`], [`mp4`], [`export`]: clip assembly and muxing.
+//! - [`timeline`]: which source owned a reserve audio track over time, so a
+//!   clip writes only the used tracks under the right names.
 #![deny(unsafe_code)]
 
 pub mod disk;
@@ -24,7 +26,9 @@ pub mod packet;
 pub mod plan;
 pub mod publish;
 pub mod ram;
+pub mod timeline;
 pub mod track_names;
 
 pub use error::ReplayError;
 pub use packet::{CodecConfig, EncodedPacket, StreamLayout, TICKS_PER_SECOND, Ticks, TrackInfo};
+pub use timeline::{TrackOwner, TrackTimeline, TrackUse};
