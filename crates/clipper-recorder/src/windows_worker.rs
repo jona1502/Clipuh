@@ -1106,7 +1106,7 @@ fn build_recording(
 
     // Initialize expensive GPU/codec resources before audio starts, otherwise
     // hardware encoder discovery can overflow the bounded audio rings.
-    let audio = RecordingAudio::start(plan, wake_tx)?;
+    let audio = RecordingAudio::start(plan, wake_tx, false)?;
     let origin = audio.as_ref().map(RecordingAudio::origin);
 
     Ok(Recording {

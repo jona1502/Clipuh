@@ -437,9 +437,10 @@ impl TrackRt {
 
 /// What one capture event does to a track. `Err` only for failures that must
 /// end the session (see [`RecordingAudio::start`]); `Ok(None)`: no change.
-/// Application tracks only ever become `Waiting`/`Failed`; device tracks end
-/// a manual recording when lost, but only turn `Waiting` in a tolerant
-/// (replay) session.
+/// Application tracks only ever become `Waiting`/`Failed`. Device tracks end a
+/// strict start (a manual recording that has not started yet) when lost or
+/// dead; in a tolerant session (replay, a manual recording that is running)
+/// they turn `Waiting`/`Failed` and render silence.
 fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<Live>, String> {
     Ok(match event {
         AudioEvent::TrackStarted { .. } => Some(Live::Capturing),
@@ -449,7 +450,7 @@ fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<
             None => return Err(format!("Audio source lost: {reason}")),
         },
         AudioEvent::Failed { message, .. } => {
-            if rt.process.is_none() && !rt.live_added {
+            if rt.process.is_none() && !rt.live_added && !tolerant {
                 return Err(format!("Audio capture failed: {message}"));
             }
             Some(Live::Failed(message))
@@ -457,6 +458,19 @@ fn transition(rt: &TrackRt, tolerant: bool, event: AudioEvent) -> Result<Option<
         // Persistent counters cover even throttled or lost events.
         AudioEvent::Overflow { .. } | AudioEvent::DeviceChanged { .. } => None,
     })
+}
+
+/// The 5 s startup deadline passed. Device tracks that still have not started
+/// fail a strict start; a tolerant one keeps them `Waiting` for the device.
+fn expire_startup(tracks: &mut [TrackRt], tolerant: bool) -> Result<(), String> {
+    let waiting = |t: &&mut TrackRt| t.process.is_none() && t.live == Live::Starting;
+    if !tolerant && tracks.iter_mut().any(|t| waiting(&t)) {
+        return Err("Audio startup timed out; recording was not started.".into());
+    }
+    for track in tracks.iter_mut().filter(waiting) {
+        track.live = Live::Waiting("The audio device did not start yet; waiting for it.".into());
+    }
+    Ok(())
 }
 
 /// A desktop or microphone track whose device is not present cannot start:
@@ -496,9 +510,10 @@ pub struct RecordingAudio {
     last_note_check: Instant,
     origin: i64,
     initial_dropped: u64,
-    /// Replay: dropped and late audio is counted and rendered as silence, and
-    /// a lost device only turns its source `Waiting` instead of failing the
-    /// session. A dead device stream (`Failed`) still fails it.
+    /// Dropped and late audio is counted and rendered as silence, a lost
+    /// device only turns its source `Waiting` and a dead one `Failed`, instead
+    /// of failing the session. Replay is tolerant from its start, a manual
+    /// recording once it has started (see [`Self::set_tolerant`]).
     tolerant: bool,
     changed: bool,
 }
@@ -506,20 +521,34 @@ pub struct RecordingAudio {
 impl RecordingAudio {
     /// Starts capturing `plan`; `Ok(None)` when nothing is capturable.
     ///
-    /// Startup policy: device tracks (desktop, microphone) must start within
-    /// 5 s, else the session fails with an actionable error. Application
-    /// tracks may stay `Waiting` ("<exe> is not running") and render silence
-    /// until the audio engine finds the process (it re-resolves by
-    /// executable); the session never fails because an app is closed. During
-    /// the session a lost application track only becomes `Waiting` again.
-    /// A lost device track fails a manual recording; a replay keeps running
-    /// (silence, `Waiting`).
-    pub fn start(plan: AudioPlan, wake: SyncSender<()>) -> Result<Option<Self>, String> {
+    /// Startup policy: a strict start (`tolerant == false`: manual recording,
+    /// audio test) requires every selected device to exist and the device
+    /// tracks (desktop, microphone) to start within 5 s, else it fails with an
+    /// actionable error, since nothing has been recorded yet. A tolerant start
+    /// (replay) never fails for a device: one that is missing, lost or slow
+    /// keeps its track and layout slot as `Waiting`, and its audio arrives
+    /// once the device appears (the capture thread retries every second).
+    /// Application tracks may stay `Waiting` ("<exe> is not running") and
+    /// render silence until the audio engine finds the process (it
+    /// re-resolves by executable); the session never fails because an app is
+    /// closed. During the session a lost application track only becomes
+    /// `Waiting` again.
+    ///
+    /// Once running, a manual recording is tolerant too (see
+    /// [`Self::set_tolerant`]): a lost device track becomes `Waiting` or
+    /// `Failed` and records silence instead of ending the recording.
+    pub fn start(
+        plan: AudioPlan,
+        wake: SyncSender<()>,
+        tolerant: bool,
+    ) -> Result<Option<Self>, String> {
         if plan.routing.tracks.is_empty() {
             return Ok(None);
         }
-        for planned in &plan.routing.tracks {
-            check_device(planned)?;
+        if !tolerant {
+            for planned in &plan.routing.tracks {
+                check_device(planned)?;
+            }
         }
         let capture = AudioCapture::start_plan(&plan.routing, AudioConfig::default(), Some(wake))
             .map_err(|e| e.to_string())?;
@@ -551,7 +580,7 @@ impl RecordingAudio {
             last_note_check: Instant::now(),
             origin: 0,
             initial_dropped: 0,
-            tolerant: false,
+            tolerant,
             changed: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -562,7 +591,8 @@ impl RecordingAudio {
         {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("Audio startup timed out; recording was not started.".into());
+                expire_startup(&mut this.tracks, tolerant)?;
+                break;
             }
             if let Ok(event) = this
                 .capture
@@ -650,7 +680,8 @@ impl RecordingAudio {
             &mut self.capture,
             &mut self.mixer,
             gain_of,
-            check_device,
+            // A device that is not there yet waits like one at session start.
+            |_| Ok(()),
         );
         for removed in &change.removed {
             self.tracks.retain(|t| t.index != removed.index);
@@ -736,9 +767,10 @@ impl RecordingAudio {
         self.origin
     }
 
-    /// Instant replay mode: audio gaps become silence plus a counter (see
-    /// [`RecordingAudio::glitched_frames`]) and a lost device only turns its
-    /// source `Waiting`.
+    /// Tolerant mode: audio gaps become silence plus a counter (see
+    /// [`RecordingAudio::glitched_frames`]), a lost device only turns its
+    /// source `Waiting` and a dead one `Failed`. Replay starts this way; a
+    /// manual recording switches to it once its strict start succeeded.
     pub fn set_tolerant(&mut self, tolerant: bool) {
         self.tolerant = tolerant;
     }
@@ -986,7 +1018,7 @@ impl AudioTest {
         let plan = AudioPlan::for_session(options, None);
         let reporter = AudioReporter::new(plan.idle_states());
         let audio =
-            RecordingAudio::start(plan, tx)?.ok_or("Enable an audio source before testing.")?;
+            RecordingAudio::start(plan, tx, false)?.ok_or("Enable an audio source before testing.")?;
         let path = directory.join(format!("Clipper_AudioTest_{}.wav", qpc_now_ticks()));
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -1424,8 +1456,8 @@ mod tests {
                 Ok(Some(Live::Failed("activation failed".into())))
             );
         }
-        // Devices present at session start keep their strict policy.
-        assert!(transition(&track(None, false), true, failed("gone")).is_err());
+        // Devices of a strict start keep their strict policy.
+        assert!(transition(&track(None, false), false, failed("gone")).is_err());
     }
 
     /// TEST M: a stream that exits after starting is reported, not kept
@@ -1563,16 +1595,20 @@ mod tests {
     }
 
     #[test]
-    fn lost_device_fails_a_manual_recording_but_not_a_replay() {
+    fn lost_device_fails_a_strict_start_but_not_a_tolerant_session() {
         let rt = track(None, false);
         assert!(transition(&rt, false, lost("unplugged")).is_err());
         assert_eq!(
             transition(&rt, true, lost("unplugged")),
             Ok(Some(Live::Waiting("unplugged".into())))
         );
-        // A dead stream fails either way.
+        // A dead stream fails a strict start, but only marks the source of a
+        // tolerant session (replay, running manual recording) as failed.
         assert!(transition(&rt, false, failed("gone")).is_err());
-        assert!(transition(&rt, true, failed("gone")).is_err());
+        assert_eq!(
+            transition(&rt, true, failed("gone")),
+            Ok(Some(Live::Failed("gone".into())))
+        );
     }
 
     #[test]
@@ -1618,7 +1654,57 @@ mod tests {
     fn no_sources_do_not_start_audio_workers() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let plan = AudioPlan::for_session(&options(Vec::new()), None);
-        assert!(RecordingAudio::start(plan, wake).unwrap().is_none());
+        assert!(RecordingAudio::start(plan, wake, false).unwrap().is_none());
+    }
+
+    /// A replay starts without the microphone and waits for it: the track
+    /// and its slot stay, audio arrives once the device appears.
+    #[test]
+    fn tolerant_start_waits_for_a_missing_microphone() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let audio = RecordingAudio::start(plan, wake, true)
+            .expect("a tolerant start never fails for a missing device")
+            .expect("the track is kept");
+        let states = audio.states();
+        assert_eq!(states.len(), 1);
+        assert!(
+            matches!(states[0].status, AudioSourceStatus::Waiting(_)),
+            "{:?}",
+            states[0].status
+        );
+    }
+
+    #[test]
+    fn strict_start_fails_for_a_missing_microphone() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![source(
+            1,
+            AudioSourceTarget::Microphone(Some("clipper-nonexistent-test-endpoint".into())),
+        )]);
+        let plan = AudioPlan::for_session(&sources, None);
+        let result = RecordingAudio::start(plan, wake, false);
+        assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    }
+
+    #[test]
+    fn startup_deadline_waits_when_tolerant_and_fails_when_strict() {
+        let mut starting = track(None, false);
+        starting.live = Live::Starting;
+        let mut quiet_app = track(Some("game.exe"), false);
+        quiet_app.live = Live::Starting;
+        let mut tracks = vec![starting, quiet_app];
+        let error = expire_startup(&mut tracks, false).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(tracks[0].live, Live::Starting, "unchanged on failure");
+        expire_startup(&mut tracks, true).unwrap();
+        assert!(matches!(&tracks[0].live, Live::Waiting(reason) if reason.contains("device")));
+        // Application tracks are settled elsewhere ("<exe> is not running").
+        assert_eq!(tracks[1].live, Live::Starting);
     }
 
     #[test]
@@ -1629,7 +1715,7 @@ mod tests {
             AudioSourceTarget::Desktop(Some("clipper-nonexistent-test-endpoint".into())),
         )]);
         let plan = AudioPlan::for_session(&sources, None);
-        let result = RecordingAudio::start(plan, wake);
+        let result = RecordingAudio::start(plan, wake, false);
         assert!(matches!(result, Err(message) if message.contains("unavailable")));
     }
 }

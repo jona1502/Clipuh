@@ -184,10 +184,7 @@ impl ReplaySession {
 
         // Initialize expensive GPU/codec resources before audio starts,
         // otherwise hardware encoder discovery can overflow the audio rings.
-        let mut audio = RecordingAudio::start(plan, wake_tx).map_err(other_failure)?;
-        if let Some(audio) = &mut audio {
-            audio.set_tolerant(true);
-        }
+        let audio = RecordingAudio::start(plan, wake_tx, true).map_err(other_failure)?;
         let origin = audio.as_ref().map_or_else(
             clipper_audio::windows::qpc_now_ticks,
             RecordingAudio::origin,
