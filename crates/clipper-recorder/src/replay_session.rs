@@ -31,6 +31,7 @@ use crate::logic::{
     repeat_lag_ticks, replay_status, replay_warning, valid_replay_duration,
 };
 use crate::recording_audio::{AudioPlan, AudioReporter, RecordingAudio, replay_labels};
+use crate::track_log::prune_before;
 use crate::windows_worker::{encoder_message, round_up_even, signal_handler};
 
 /// Longest wait for a capture/audio wake. Short on purpose: on a static scene
@@ -44,9 +45,6 @@ const MAX_REPEATS_PER_PUMP: usize = 16;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the audio track timeline drops what the buffer no longer holds.
 const TIMELINE_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
-/// Footage older than the buffer's oldest keyframe a clip may still need
-/// (the video end the buffer is measured from runs slightly ahead of it).
-const TIMELINE_PRUNE_SLACK: i64 = 2 * clipper_replay::TICKS_PER_SECOND;
 
 /// A real frame waiting for the repeats that fill the slots before it.
 struct PendingFrame {
@@ -347,13 +345,8 @@ impl ReplaySession {
         let Some(buffer) = &self.buffer else {
             return;
         };
-        let buffered = i64::try_from(buffer.stats().buffered.as_nanos() / 100).unwrap_or(i64::MAX);
-        let start = self
-            .timeline
-            .end_ticks()
-            .saturating_sub(buffered)
-            .saturating_sub(TIMELINE_PRUNE_SLACK);
-        self.audio.prune(start.max(0));
+        let before = prune_before(self.timeline.end_ticks(), buffer.stats().buffered);
+        self.audio.prune(before);
     }
 
     /// Skips a stall of the whole process instead of ending the session: the

@@ -1417,6 +1417,29 @@ mod tests {
         assert_eq!(options, before);
     }
 
+    /// The separate-tracks toggle is part of what an automatic restart starts
+    /// with: flipping it alone (no source change) is stored like any change.
+    #[test]
+    fn replay_restart_options_keep_the_separate_tracks_toggle() {
+        let mut options = replay_options();
+        assert!(options.recording.audio.separate_tracks);
+        let mut audio = options.recording.audio.clone();
+        audio.separate_tracks = false;
+        update_replay_options(&mut options, &RecorderCommand::SetAudioSources(audio.clone()));
+        assert!(!options.recording.audio.separate_tracks);
+        assert_eq!(options.recording.audio.sources, audio.sources);
+        // A gain change later keeps the toggle.
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioGain {
+                source: 1,
+                gain_percent: 50,
+            },
+        );
+        assert!(!options.recording.audio.separate_tracks);
+        assert_eq!(options.recording.audio.sources[0].gain_percent, 50);
+    }
+
     #[test]
     fn rounds_up_to_even() {
         assert_eq!(round_up_even(1920), 1920);

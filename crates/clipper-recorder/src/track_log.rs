@@ -43,6 +43,23 @@ fn owner_of(owner: &SlotOwner) -> TrackOwner {
     TrackOwner::new(owner.key.clone(), owner.label.clone())
 }
 
+/// Footage older than the buffer's oldest keyframe that a clip may still
+/// need: the video end the buffer is measured from runs slightly ahead of what
+/// the buffer holds.
+pub const PRUNE_SLACK: Ticks = 2 * clipper_replay::TICKS_PER_SECOND;
+
+/// Session time before which no clip can start: the video end minus what the
+/// buffer holds minus [`PRUNE_SLACK`]. Entries in effect at that time are
+/// kept by `prune`, so every clip interval at or after the aligned clip start
+/// (never before the oldest buffered keyframe) resolves as without pruning.
+pub fn prune_before(video_end: Ticks, buffered: std::time::Duration) -> Ticks {
+    let buffered = Ticks::try_from(buffered.as_nanos() / 100).unwrap_or(Ticks::MAX);
+    video_end
+        .saturating_sub(buffered)
+        .saturating_sub(PRUNE_SLACK)
+        .max(0)
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackLog {
     timeline: TrackTimeline,
@@ -228,6 +245,38 @@ mod tests {
         let before = log.timeline().entry_count(1);
         log.sync_mix(false, true, 8 * SECOND);
         assert_eq!(log.timeline().entry_count(1), before);
+    }
+
+    /// Pruning against the buffer start never changes how a clip that starts
+    /// at or after the oldest buffered keyframe resolves, and the prune point
+    /// is never later than that keyframe.
+    #[test]
+    fn pruning_against_the_buffer_start_keeps_every_possible_clip() {
+        use std::time::Duration;
+        let mut log = TrackLog::new(true, &[change(0, 0, 1, "A")]);
+        log.apply(&[change(0, 20 * SECOND, 2, "B")]);
+        log.apply(&[change(0, 50 * SECOND, 3, "C")]);
+        log.sync_mix(false, true, 80 * SECOND);
+        // 100 s of video, 30 s buffered: the oldest keyframe is at 70 s.
+        let (video_end, buffered) = (100 * SECOND, Duration::from_secs(30));
+        let before = prune_before(video_end, buffered);
+        assert!(before <= 70 * SECOND, "{before}");
+        let full = log.timeline();
+        log.prune(before);
+        let pruned = log.timeline();
+        for start in [70, 72, 80, 95] {
+            for track in 1..=REPLAY_AUDIO_TRACKS as u8 {
+                assert_eq!(
+                    pruned.resolve(track, start * SECOND, 100 * SECOND),
+                    full.resolve(track, start * SECOND, 100 * SECOND),
+                    "track {track} from {start} s"
+                );
+            }
+        }
+        assert!(pruned.entry_count(2) < full.entry_count(2));
+        // Short sessions and huge buffers never go negative.
+        assert_eq!(prune_before(SECOND, Duration::from_secs(60)), 0);
+        assert_eq!(prune_before(0, Duration::MAX), 0);
     }
 
     #[test]
