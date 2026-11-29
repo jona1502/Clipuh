@@ -774,6 +774,7 @@ dependencies = [
  "clipper-editor",
  "clipper-encoder",
  "clipper-platform",
+ "clipper-replay",
  "windows",
  "windows-core",
 ]
