@@ -21,7 +21,7 @@ use crate::error::ReplayError;
 use crate::hybrid::ReplaySnapshot;
 use crate::mp4;
 use crate::packet::{TICKS_PER_SECOND, Ticks};
-use crate::plan::plan_clip;
+use crate::plan::plan_clip_with_timeline;
 
 /// Free space that must remain after the clip is written.
 const FREE_SPACE_MARGIN: u64 = 16 * 1024 * 1024;
@@ -165,11 +165,12 @@ pub(crate) fn export_clip_with<F: ExportFs>(
         .iter()
         .map(|gop| gop.load())
         .collect::<Result<Vec<_>, _>>()?;
-    let plan = plan_clip(
+    let plan = plan_clip_with_timeline(
         &snapshot.layout,
         &gops,
         duration_to_ticks(snapshot.requested),
         snapshot.end_pts,
+        &snapshot.timeline,
     )?;
     drop(gops);
 
@@ -406,6 +407,7 @@ mod tests {
     use super::*;
     use crate::hybrid::GopRef;
     use crate::plan::test_support::*;
+    use crate::timeline::TrackTimeline;
     use std::sync::mpsc::channel;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -426,6 +428,7 @@ mod tests {
                 gops: simple_gops(1).into_iter().map(GopRef::Ram).collect(),
                 requested: Duration::from_secs(2),
                 end_pts: ms(6000),
+                timeline: TrackTimeline::default(),
             },
             final_path,
         }

@@ -44,7 +44,10 @@ pub struct TrackInfo {
 
 /// Track list of one replay session. Index = `EncodedPacket::track`.
 /// Track 0 is always the H.264 video track; later tracks are AAC audio,
-/// track 1 being the primary mix. The layout never changes during a session.
+/// track 1 being the primary mix. The layout never changes during a session;
+/// which source feeds an audio track (and whether it is used at all) does,
+/// see [`crate::timeline::TrackTimeline`]: a clip writes only the used audio
+/// tracks, named after their owners.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamLayout {
     pub tracks: Vec<TrackInfo>,
