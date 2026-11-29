@@ -12,10 +12,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED,
-    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
+    IAudioClient, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -155,15 +155,19 @@ impl Drop for ComGuard {
 /// HRESULT_FROM_WIN32(ERROR_NOT_FOUND), the real `E_NOTFOUND`.
 const E_NOTFOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 
+/// Whether `code` says the device or the audio service behind a stream is
+/// gone (unplugged, disabled, format changed, audio service stopped).
+pub(crate) fn is_device_gone(code: HRESULT) -> bool {
+    code == AUDCLNT_E_DEVICE_INVALIDATED
+        || code == AUDCLNT_E_RESOURCES_INVALIDATED
+        || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+}
+
 /// Maps a WASAPI/MMDevice error: device gone, busy or missing is
 /// `SourceUnavailable` (retryable), anything else `Os`.
 pub(crate) fn map_os_error(context: &str, error: &windows::core::Error) -> AudioError {
     let code = error.code();
-    if code == AUDCLNT_E_DEVICE_INVALIDATED
-        || code == AUDCLNT_E_DEVICE_IN_USE
-        || code == AUDCLNT_E_RESOURCES_INVALIDATED
-        || code == E_NOTFOUND
-    {
+    if is_device_gone(code) || code == AUDCLNT_E_DEVICE_IN_USE || code == E_NOTFOUND {
         AudioError::SourceUnavailable(format!("{context}: {error}"))
     } else {
         AudioError::Os(format!("{context}: {error}"))
@@ -399,6 +403,9 @@ const REOPEN_BACKOFF: Duration = Duration::from_millis(500);
 const LEVEL_IDLE: Duration = Duration::from_millis(200);
 /// Extra attempts for a non-`SourceUnavailable` error on the first open.
 const FIRST_OPEN_RETRIES: u32 = 3;
+/// Spacing of reopen attempts after `Failed` was reported (interruptible by
+/// stop). The source keeps retrying, so it recovers without a manual toggle.
+const FAILED_RETRY: Duration = Duration::from_secs(2);
 
 struct Worker {
     track: usize,
@@ -475,6 +482,7 @@ impl Worker {
         let _mmcss = Mmcss::join_pro_audio();
         let mut first = true;
         let mut first_failures = 0u32;
+        let mut failed_reported = false;
         let mut lost_reported = false;
         let mut last_description: Option<String> = None;
         loop {
@@ -483,6 +491,13 @@ impl Worker {
                 Err(error) => {
                     let reason = match error {
                         AudioError::SourceUnavailable(reason) => reason,
+                        // `Failed` was reported already: keep trying quietly.
+                        _ if failed_reported => {
+                            if self.wait_for(FAILED_RETRY) {
+                                return;
+                            }
+                            continue;
+                        }
                         other if first => {
                             first_failures += 1;
                             if first_failures > FIRST_OPEN_RETRIES {
@@ -490,7 +505,17 @@ impl Worker {
                                     track: self.track,
                                     message: other.to_string(),
                                 });
-                                return;
+                                // Unsupported cannot recover; anything else
+                                // may (device plugged in, service started).
+                                if matches!(other, AudioError::Unsupported(_)) {
+                                    return;
+                                }
+                                failed_reported = true;
+                                first = false;
+                                if self.wait_for(FAILED_RETRY) {
+                                    return;
+                                }
+                                continue;
                             }
                             if self.wait_stop() {
                                 return;
@@ -500,14 +525,18 @@ impl Worker {
                         other => other.to_string(),
                     };
                     first = false;
-                    if !lost_reported {
+                    if !lost_reported && !failed_reported {
                         lost_reported = true;
                         self.emit(AudioEvent::SourceLost {
                             track: self.track,
                             reason,
                         });
                     }
-                    if self.wait_stop() {
+                    if self.wait_for(if failed_reported {
+                        FAILED_RETRY
+                    } else {
+                        RETRY_INTERVAL
+                    }) {
                         return;
                     }
                     continue;
@@ -530,6 +559,7 @@ impl Worker {
                 continue;
             }
             lost_reported = false;
+            failed_reported = false;
             self.next_timestamp = None;
             self.emit(AudioEvent::TrackStarted { track: self.track });
             if last_description
@@ -618,6 +648,15 @@ impl Worker {
             }
             if last_poll.elapsed() >= self.source.poll_interval() {
                 last_poll = Instant::now();
+                // The event may never fire once the device is gone, so ask
+                // the client. Every other error is ignored: process loopback
+                // clients can answer E_NOTIMPL and must keep working.
+                // SAFETY: the client belongs to a started stream.
+                if let Err(error) = unsafe { stream.client.GetCurrentPadding() }
+                    && is_device_gone(error.code())
+                {
+                    return Exit::Drain(format!("IAudioClient::GetCurrentPadding: {error}"));
+                }
                 if self.source.needs_reopen() {
                     return Exit::Reopen;
                 }
@@ -861,6 +900,100 @@ mod tests {
         );
         assert!(events.contains(&AudioEvent::TrackStarted { track: 1 }));
         assert!(packets > 0, "no packets from microphone");
+    }
+
+    /// Source whose `open` always fails with `error`, counting the calls.
+    struct FailingSource {
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+        error: fn() -> AudioError,
+    }
+
+    impl StreamSource for FailingSource {
+        fn open(&mut self, _channels: u16) -> Result<OpenedStream, AudioError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Err((self.error)())
+        }
+    }
+
+    fn spawn_failing(
+        error: fn() -> AudioError,
+    ) -> (
+        StreamThread,
+        Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::mpsc::Receiver<AudioEvent>,
+    ) {
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (producer, _consumer) = audio_ring(2, 100);
+        let (tx, rx) = sync_channel(64);
+        let source = Box::new(FailingSource {
+            opens: Arc::clone(&opens),
+            error,
+        });
+        let thread =
+            StreamThread::spawn(3, 2, source, producer, Arc::new(LevelCell::default()), tx)
+                .expect("spawn");
+        (thread, opens, rx)
+    }
+
+    #[test]
+    fn os_error_fails_once_then_keeps_retrying_and_stops_promptly() {
+        let (thread, opens, rx) = spawn_failing(|| AudioError::Os("boom".into()));
+        // Failed arrives after the 1 s startup retries.
+        let failed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Failed event");
+        assert!(matches!(failed, AudioEvent::Failed { track: 3, .. }));
+        let at_failed = opens.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while opens.load(Ordering::SeqCst) <= at_failed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            opens.load(Ordering::SeqCst) > at_failed,
+            "no open() after Failed"
+        );
+        // Wait for the next retry, so stop lands inside the 2 s pause.
+        let started = Instant::now();
+        thread.stop();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let spam = rx
+            .try_iter()
+            .filter(|e| matches!(e, AudioEvent::Failed { .. } | AudioEvent::SourceLost { .. }))
+            .count();
+        assert_eq!(spam, 0, "Failed/SourceLost repeated while retrying");
+    }
+
+    #[test]
+    fn unsupported_error_fails_once_and_never_reopens() {
+        let (thread, opens, rx) = spawn_failing(|| AudioError::Unsupported("nope".into()));
+        let failed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Failed event");
+        assert!(matches!(failed, AudioEvent::Failed { track: 3, .. }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(thread.is_finished(), "thread must exit after Unsupported");
+        let after_exit = opens.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(opens.load(Ordering::SeqCst), after_exit);
+        thread.stop();
+        assert_eq!(
+            rx.try_iter()
+                .filter(|e| matches!(e, AudioEvent::Failed { .. }))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn device_gone_covers_invalidated_resources_and_stopped_service() {
+        assert!(is_device_gone(AUDCLNT_E_DEVICE_INVALIDATED));
+        assert!(is_device_gone(AUDCLNT_E_RESOURCES_INVALIDATED));
+        assert!(is_device_gone(AUDCLNT_E_SERVICE_NOT_RUNNING));
+        assert!(!is_device_gone(windows::Win32::Foundation::E_NOTIMPL));
+        assert!(!is_device_gone(AUDCLNT_E_DEVICE_IN_USE));
     }
 
     #[test]
