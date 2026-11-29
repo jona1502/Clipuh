@@ -167,7 +167,10 @@ impl AudioCapture {
     /// Starts exactly `plan`, waking the consumer only when packets/events
     /// arrive. The callback must never block or allocate. A process source
     /// whose app is not running does not fail the start: its thread reports
-    /// `SourceLost` and keeps retrying.
+    /// `SourceLost` and keeps retrying. A plan without tracks is refused
+    /// (`NothingToCapture`): manual recordings and the audio test need a
+    /// source; an instant replay that may start without one uses
+    /// [`Self::start_empty`].
     pub fn start_plan(
         plan: &RoutingPlan,
         config: AudioConfig,
@@ -177,13 +180,33 @@ impl AudioCapture {
             return Err(AudioError::NothingToCapture);
         }
         check_supported(plan, process::capabilities())?;
-        // Taken before the threads spawn so no packet predates the origin.
+        let mut this = Self::new(plan.warnings.clone(), config, wake);
+        for planned in &plan.tracks {
+            // On error `this` is dropped, which stops every started thread.
+            this.add_track(planned)?;
+        }
+        Ok(this)
+    }
+
+    /// A capture without any track, for an instant replay that has no
+    /// capturable source yet: no thread runs and nothing is delivered until
+    /// [`Self::add_track`] starts one.
+    pub fn start_empty(config: AudioConfig, wake: Option<SyncSender<()>>) -> Self {
+        Self::new(Vec::new(), config, wake)
+    }
+
+    fn new(
+        warnings: Vec<(u32, RoutingWarning)>,
+        config: AudioConfig,
+        wake: Option<SyncSender<()>>,
+    ) -> Self {
+        // Taken before any thread spawns so no packet predates the origin.
         let started_at = qpc_now_ticks();
         let (events_tx, events) = sync_channel(config.event_capacity.max(1));
-        let mut this = Self {
+        Self {
             slots: Vec::new(),
             tracks: Vec::new(),
-            warnings: plan.warnings.clone(),
+            warnings,
             workers: Vec::new(),
             retiring: Vec::new(),
             finished: Vec::new(),
@@ -196,12 +219,7 @@ impl AudioCapture {
             removed_dropped: 0,
             stopped: false,
             started_at,
-        };
-        for planned in &plan.tracks {
-            // On error `this` is dropped, which stops every started thread.
-            this.add_track(planned)?;
         }
-        Ok(this)
     }
 
     /// Starts one more track while capture runs and returns its index (new,
@@ -746,6 +764,33 @@ mod tests {
             }],
             warnings: Vec::new(),
         }
+    }
+
+    /// A replay session may start without any source: the capture then has no
+    /// track and no thread, delivers nothing and can still gain tracks later.
+    /// Manual recordings and the audio test keep refusing an empty plan.
+    #[test]
+    fn an_empty_capture_starts_only_for_a_replay() {
+        let config = AudioConfig::default();
+        assert_eq!(
+            AudioCapture::start_plan(&RoutingPlan::default(), config, None).err(),
+            Some(AudioError::NothingToCapture)
+        );
+        assert_eq!(
+            AudioCapture::start(&AudioSelection::default(), config).err(),
+            Some(AudioError::NothingToCapture)
+        );
+        let mut capture = AudioCapture::start_empty(config, None);
+        assert!(capture.tracks().is_empty());
+        assert!(capture.warnings().is_empty());
+        assert_eq!(capture.read_frames(|_| panic!("no packet expected")), 0);
+        assert!(capture.take_finished().is_empty());
+        assert_eq!(capture.dropped_frames(), 0);
+        assert!(!capture.had_source_failure());
+        assert!(!capture.remove_track(0));
+        assert!(capture.started_at() > 0);
+        let summary = capture.stop();
+        assert!(summary.frames.is_empty());
     }
 
     #[test]

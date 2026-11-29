@@ -14,6 +14,8 @@
 pub mod desktop;
 pub mod gate;
 pub mod live;
+#[cfg(test)]
+mod live_slots_tests;
 pub mod mix;
 pub mod mixer;
 pub mod parts;

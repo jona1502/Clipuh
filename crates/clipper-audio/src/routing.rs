@@ -73,6 +73,32 @@ pub struct PlannedTrack {
     pub stream: StreamPlan,
 }
 
+impl PlannedTrack {
+    /// Identifies what this source captures, for the timeline of an isolated
+    /// track (see [`crate::live`]): the source id plus its kind and target.
+    /// Two tracks with the same key are the same owner, whatever their
+    /// labels say: every desktop shape of one source (full mix, without one
+    /// application, without several) shares the key of its output device,
+    /// while another application, microphone or device is another owner.
+    /// Executable names compare case-insensitively like [`ProcessTarget`].
+    pub fn owner_key(&self) -> String {
+        let what = match &self.stream {
+            StreamPlan::Microphone(MicrophoneChoice::Default) => "mic".to_owned(),
+            StreamPlan::Microphone(MicrophoneChoice::Device(id)) => format!("mic:{id}"),
+            StreamPlan::ProcessInclude(ProcessTarget::Pid(pid)) => format!("pid:{pid}"),
+            StreamPlan::ProcessInclude(ProcessTarget::Executable(exe)) => {
+                format!("app:{}", exe.to_ascii_lowercase())
+            }
+            StreamPlan::EndpointLoopback(device)
+            | StreamPlan::DesktopRemainder { device, .. } => match device {
+                None => "desktop".to_owned(),
+                Some(id) => format!("desktop:{id}"),
+            },
+        };
+        format!("{}:{what}", self.source)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutingWarning {
     /// Process loopback needs Windows 10 build 20348+ / Windows 11.
