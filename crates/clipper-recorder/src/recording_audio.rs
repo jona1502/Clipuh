@@ -11,9 +11,10 @@
 //! [`RecordingAudio::set_noise_gate`]).
 //!
 //! Devices are handled strictly only where nothing has been recorded yet: a
-//! manual recording or audio test refuses to start when a selected device is
-//! missing. A replay start is tolerant, and so is a manual recording once it
-//! runs: a missing, lost or dead device becomes `Waiting`/`Failed` and
+//! manual recording or audio test refuses to start when a selected device (also
+//! the output device of a desktop remainder) is missing. A replay start is
+//! tolerant, and so is a manual recording once it runs: a missing, lost or dead
+//! device becomes `Waiting`/`Failed` and
 //! records silence, dropped and late audio is counted (see
 //! [`RecordingAudio::loss`]), never fatal. A stall of the whole process is
 //! skipped, not recorded ([`RecordingAudio::rebase`]).
@@ -414,12 +415,18 @@ struct TrackRt {
     /// May legitimately deliver no packet at all (a desktop remainder behind
     /// process loopback, which Windows may not feed while nothing plays).
     quiet_ok: bool,
+    /// A desktop remainder bound to a selected output device. Losing the
+    /// device is a real loss (the engine latches only that, never a process
+    /// that is not running), unlike the routine comings and goings of the
+    /// remainder's applications.
+    device_bound: bool,
     live: Live,
     gain: f32,
     /// Started by a live source change. Its failure only marks the source
     /// `Failed`: adding a broken device must not end a running replay.
     live_added: bool,
-    /// Status note (applications a composed desktop cannot contain).
+    /// Status note (applications a composed desktop cannot contain, surplus
+    /// instances of an application that are not captured).
     note: Option<String>,
 }
 
@@ -436,6 +443,13 @@ impl TrackRt {
                 planned.content,
                 TrackContent::DesktopExcluding(_) | TrackContent::DesktopExcludingMany(_)
             ),
+            device_bound: matches!(
+                planned.stream,
+                routing::StreamPlan::DesktopRemainder {
+                    device: Some(_),
+                    ..
+                }
+            ),
             live: Live::Starting,
             gain,
             live_added,
@@ -447,10 +461,12 @@ impl TrackRt {
 impl TrackRt {
     /// Losing this track is routine and the capture thread recovers by
     /// itself: an application that exits, or the desktop remainder that
-    /// reopens as the full mix when its excluded application exits. Never
-    /// fails a session.
+    /// follows its applications (the full mix while its excluded application
+    /// is not running). Never fails a session. A remainder on a selected
+    /// device is the exception once that device is gone, like any device
+    /// track.
     fn loss_is_routine(&self) -> bool {
-        self.process.is_some() || self.quiet_ok
+        self.process.is_some() || (self.quiet_ok && !self.device_bound)
     }
 }
 
@@ -492,17 +508,35 @@ fn expire_startup(tracks: &mut [TrackRt], tolerant: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// The device a strict start must find: `(flow, selected id)`, where `None`
+/// means the Windows default. `None` for streams that need no device: process
+/// loopback is system-wide, and a desktop remainder without a selected device
+/// follows whatever plays; with one, that device has to be there like for a
+/// desktop track of its own.
+fn device_to_check(stream: &routing::StreamPlan) -> Option<(DeviceFlow, Option<&String>)> {
+    match stream {
+        routing::StreamPlan::EndpointLoopback(device) => {
+            Some((DeviceFlow::Render, device.as_ref()))
+        }
+        routing::StreamPlan::DesktopRemainder {
+            device: Some(id), ..
+        } => Some((DeviceFlow::Render, Some(id))),
+        routing::StreamPlan::Microphone(MicrophoneChoice::Device(id)) => {
+            Some((DeviceFlow::Capture, Some(id)))
+        }
+        routing::StreamPlan::Microphone(MicrophoneChoice::Default) => {
+            Some((DeviceFlow::Capture, None))
+        }
+        routing::StreamPlan::DesktopRemainder { device: None, .. }
+        | routing::StreamPlan::ProcessInclude(_) => None,
+    }
+}
+
 /// A desktop or microphone track whose device is not present cannot start:
 /// an actionable error instead of a stream that never delivers.
 fn check_device(planned: &PlannedTrack) -> Result<(), String> {
-    let (flow, selected) = match &planned.stream {
-        routing::StreamPlan::EndpointLoopback(device) => (DeviceFlow::Render, device.as_ref()),
-        routing::StreamPlan::Microphone(MicrophoneChoice::Device(id)) => {
-            (DeviceFlow::Capture, Some(id))
-        }
-        routing::StreamPlan::Microphone(MicrophoneChoice::Default) => (DeviceFlow::Capture, None),
-        // Process loopback is system-wide: no device to check.
-        _ => return Ok(()),
+    let Some((flow, selected)) = device_to_check(&planned.stream) else {
+        return Ok(());
     };
     let devices = list_devices(flow).map_err(|e| e.to_string())?;
     if devices
@@ -515,6 +549,28 @@ fn check_device(planned: &PlannedTrack) -> Result<(), String> {
             "Selected {flow:?} audio device is unavailable. Select an available device or disable this source."
         ))
     }
+}
+
+/// The status note of a track from what its capture cannot contain:
+/// `unseparable` audio of a desktop remainder (it would duplicate a
+/// separated application) and `capped` applications with more running
+/// instances than are captured.
+fn track_note(unseparable: &[String], capped: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !unseparable.is_empty() {
+        parts.push(format!(
+            "Not in desktop audio (would duplicate a separated app): {}",
+            unseparable.join(", ")
+        ));
+    }
+    if !capped.is_empty() {
+        parts.push(format!(
+            "Only the first {} running instances are recorded; not recorded: {}",
+            clipper_audio::desktop::MAX_PARTS,
+            capped.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 pub struct RecordingAudio {
@@ -963,21 +1019,19 @@ impl RecordingAudio {
         self.drain_events()
     }
 
-    /// Re-reads (at most once a second) which applications a composed
-    /// desktop track cannot contain, for its status and the log.
+    /// Re-reads (at most once a second) what a track cannot contain (audio a
+    /// composed desktop track must leave out, instances of an application
+    /// beyond the cap), for its status and the log.
     fn refresh_notes(&mut self) {
         if self.last_note_check.elapsed() < NOTE_INTERVAL {
             return;
         }
         self.last_note_check = Instant::now();
         for track in &mut self.tracks {
-            let names = self.capture.unseparable(track.index);
-            let note = (!names.is_empty()).then(|| {
-                format!(
-                    "Not in desktop audio (would duplicate a separated app): {}",
-                    names.join(", ")
-                )
-            });
+            let note = track_note(
+                &self.capture.unseparable(track.index),
+                &self.capture.capped(track.index),
+            );
             if note != track.note {
                 if let Some(note) = &note {
                     log::warn!("audio source {}: {note}", track.source);
@@ -1544,6 +1598,7 @@ mod tests {
             source: 1,
             process: process.map(str::to_owned),
             quiet_ok,
+            device_bound: false,
             live: Live::Capturing,
             gain: 1.0,
             live_added: false,
@@ -1728,6 +1783,126 @@ mod tests {
             Ok(Some(Live::Waiting("target exited".into())))
         );
         assert!(!track(None, false).loss_is_routine());
+    }
+
+    fn remainder_plan(device: Option<&str>) -> clipper_audio::routing::StreamPlan {
+        clipper_audio::routing::StreamPlan::DesktopRemainder {
+            excluded: vec![ProcessTarget::Executable("Discord.exe".into())],
+            device: device.map(str::to_owned),
+        }
+    }
+
+    /// A strict start needs the device of a remainder that follows a selected
+    /// output device, like any desktop track; a remainder without one needs
+    /// none (process loopback is system-wide).
+    #[test]
+    fn a_strict_start_checks_the_selected_device_of_a_remainder() {
+        assert_eq!(
+            device_to_check(&remainder_plan(Some("dev"))),
+            Some((DeviceFlow::Render, Some(&"dev".to_owned())))
+        );
+        assert_eq!(device_to_check(&remainder_plan(None)), None);
+        assert_eq!(
+            device_to_check(&clipper_audio::routing::StreamPlan::ProcessInclude(
+                ProcessTarget::Executable("a.exe".into())
+            )),
+            None
+        );
+        assert_eq!(
+            device_to_check(&clipper_audio::routing::StreamPlan::EndpointLoopback(None)),
+            Some((DeviceFlow::Render, None))
+        );
+    }
+
+    #[test]
+    fn a_remainder_on_a_missing_device_fails_a_strict_start() {
+        let (wake, _) = std::sync::mpsc::sync_channel(1);
+        let sources = options(vec![
+            source(
+                1,
+                AudioSourceTarget::Application("clipper-no-such-app.exe".into()),
+            ),
+            source(
+                2,
+                AudioSourceTarget::Desktop(Some("clipper-nonexistent-test-endpoint".into())),
+            ),
+        ]);
+        let plan = AudioPlan::for_session(&sources, None);
+        assert!(matches!(
+            plan.routing.tracks[1].stream,
+            clipper_audio::routing::StreamPlan::DesktopRemainder { .. }
+        ));
+        let result = RecordingAudio::start(plan, wake, false);
+        assert!(matches!(result, Err(message) if message.contains("unavailable")));
+    }
+
+    /// The remainder of a selected device that goes missing is a device
+    /// loss: the strict start ends on it, and the latched failure counts
+    /// against the recording (`loss`, `check_latched_failure`) like for a
+    /// desktop track of its own. A remainder on the default device and an
+    /// application stay routine.
+    #[test]
+    fn a_remainder_on_a_selected_device_is_not_routine_once_the_device_is_lost() {
+        let planned = |stream, content| PlannedTrack {
+            source: 1,
+            content,
+            stream,
+        };
+        let bound = TrackRt::new(
+            0,
+            &planned(
+                remainder_plan(Some("dev")),
+                TrackContent::DesktopExcluding("Discord.exe".into()),
+            ),
+            1.0,
+            false,
+        );
+        assert!(bound.quiet_ok && bound.device_bound);
+        assert!(!bound.loss_is_routine());
+        assert!(transition(&bound, false, lost("device removed")).is_err());
+        assert_eq!(
+            transition(&bound, true, lost("device removed")),
+            Ok(Some(Live::Waiting("device removed".into())))
+        );
+        let unbound = TrackRt::new(
+            0,
+            &planned(
+                remainder_plan(None),
+                TrackContent::DesktopExcluding("Discord.exe".into()),
+            ),
+            1.0,
+            false,
+        );
+        assert!(unbound.quiet_ok && !unbound.device_bound);
+        assert!(unbound.loss_is_routine());
+        assert!(transition(&unbound, false, lost("x")).is_ok());
+        let app = TrackRt::new(
+            0,
+            &planned(
+                clipper_audio::routing::StreamPlan::ProcessInclude(ProcessTarget::Executable(
+                    "Discord.exe".into(),
+                )),
+                TrackContent::Application("Discord.exe".into()),
+            ),
+            1.0,
+            false,
+        );
+        assert!(app.loss_is_routine());
+    }
+
+    #[test]
+    fn notes_say_what_a_track_cannot_contain() {
+        assert_eq!(track_note(&[], &[]), None);
+        let note = track_note(&["explorer.exe".into()], &[]).unwrap();
+        assert!(note.contains("would duplicate") && note.contains("explorer.exe"));
+        let note = track_note(&[], &["Chrome.exe".into()]).unwrap();
+        assert!(note.contains("Chrome.exe"), "{note}");
+        assert!(
+            note.contains(&clipper_audio::desktop::MAX_PARTS.to_string()),
+            "{note}"
+        );
+        let both = track_note(&["a.exe".into()], &["b.exe".into()]).unwrap();
+        assert!(both.contains("a.exe") && both.contains("b.exe"));
     }
 
     #[test]
