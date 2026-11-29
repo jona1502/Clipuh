@@ -9,6 +9,14 @@
 //! an isolated track only if it owned one at session start. Gain and noise
 //! gate changes are live ([`RecordingAudio::set_gain`],
 //! [`RecordingAudio::set_noise_gate`]).
+//!
+//! Devices are handled strictly only where nothing has been recorded yet: a
+//! manual recording or audio test refuses to start when a selected device is
+//! missing. A replay start is tolerant, and so is a manual recording once it
+//! runs: a missing, lost or dead device becomes `Waiting`/`Failed` and
+//! records silence, dropped and late audio is counted (see
+//! [`RecordingAudio::loss`]), never fatal. A stall of the whole process is
+//! skipped, not recorded ([`RecordingAudio::rebase`]).
 //! Each source passes through its linked stereo gate before ramped gain and
 //! limiting, then feeds both mix and isolated tracks. Thresholds therefore
 //! remain independent of gain, Mute and Solo. Gating changes no timestamps.
@@ -60,6 +68,15 @@ const METER_INTERVAL: Duration = Duration::from_millis(33);
 /// How often a composed desktop track's unseparable-application list is
 /// re-read for the UI status and the log.
 const NOTE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After a skipped stall, ring overflow is not counted for this long: the
+/// devices hand over the audio buffered during the stall in a burst.
+const STALL_SETTLE: Duration = Duration::from_secs(1);
+
+/// Audio stamped this long after the video end still belongs to the time
+/// before a stall (the video end trails real time by about a frame and the
+/// worker step lasts up to 30 ms); anything later is the stalled time.
+const STALL_START_SLACK: i64 = 1_000_000;
 
 /// Mixer sources resolved against the session's capture source and the
 /// Windows version.
@@ -512,6 +529,15 @@ pub struct RecordingAudio {
     last_note_check: Instant,
     origin: i64,
     initial_dropped: u64,
+    /// While a stall is skipped: captured packets stamped later than this are
+    /// discarded instead of mixed (see [`Self::rebase`]).
+    ignore_after: Option<i64>,
+    /// Until then, ring overflow counts as part of a skipped stall.
+    settle_until: Option<Instant>,
+    /// Ring overflow seen by the last `ingest`, and the part of it that
+    /// belongs to skipped stalls.
+    seen_dropped: u64,
+    forgiven_dropped: u64,
     /// Dropped and late audio is counted and rendered as silence, a lost
     /// device only turns its source `Waiting` and a dead one `Failed`, instead
     /// of failing the session. Replay is tolerant from its start, a manual
@@ -582,6 +608,10 @@ impl RecordingAudio {
             last_note_check: Instant::now(),
             origin: 0,
             initial_dropped: 0,
+            ignore_after: None,
+            settle_until: None,
+            seen_dropped: 0,
+            forgiven_dropped: 0,
             tolerant,
             changed: false,
         };
@@ -623,6 +653,7 @@ impl RecordingAudio {
             }
         }
         this.initial_dropped = this.capture.dropped_frames();
+        this.seen_dropped = this.initial_dropped;
         this.changed = false;
         Ok(Some(this))
     }
@@ -779,10 +810,26 @@ impl RecordingAudio {
 
     /// Audio frames lost to ring overflow or the mixing window since start.
     pub fn glitched_frames(&self) -> u64 {
-        self.capture
-            .dropped_frames()
+        self.dropped_frames() + self.mixer.late_frames()
+    }
+
+    /// Ring overflow since start, without what belongs to a skipped stall.
+    fn dropped_frames(&self) -> u64 {
+        // Within the settling time the live count may still contain a burst
+        // the next `ingest` has not forgiven yet.
+        let total = if self.settling() {
+            self.seen_dropped
+        } else {
+            self.capture.dropped_frames()
+        };
+        total
             .saturating_sub(self.initial_dropped)
-            + self.mixer.late_frames()
+            .saturating_sub(self.forgiven_dropped)
+    }
+
+    fn settling(&self) -> bool {
+        self.settle_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// What this session lost of its audio so far, with the `error` of the
@@ -847,9 +894,21 @@ impl RecordingAudio {
         video_end: i64,
         shift: i64,
     ) -> Result<(), String> {
+        // The devices hand over what they buffered during the stall, stamped
+        // beyond the video end: that is the stalled time itself, so it is
+        // discarded unseen (neither late audio nor a re-anchor of its source).
+        // What overflows the capture rings meanwhile belongs to the stall as
+        // well: it is forgiven until the devices have settled.
+        self.settle_until = Some(Instant::now() + STALL_SETTLE);
+        self.ignore_after = Some(
+            self.origin
+                .saturating_add(video_end)
+                .saturating_add(STALL_START_SLACK),
+        );
         // The clock already ran ahead, so this renders exactly up to the old
         // video end (`min(now - lag, origin + video_end)`).
         let result = self.pump(sink, false, video_end);
+        self.ignore_after = None;
         self.mixer.rebase(shift);
         self.origin = self.origin.saturating_add(shift);
         result
@@ -862,7 +921,11 @@ impl RecordingAudio {
 
     /// Moves captured packets into the mixer and applies capture events.
     fn ingest(&mut self, finish: bool) -> Result<(), String> {
+        let ignore_after = self.ignore_after;
         let push = |mixer: &mut TimelineMixer, frame: clipper_audio::AudioFrameRef<'_>| {
+            if ignore_after.is_some_and(|limit| frame.timestamp > limit) {
+                return;
+            }
             mixer.push_input(
                 frame.track,
                 frame.input,
@@ -885,11 +948,13 @@ impl RecordingAudio {
             }
         }
         self.refresh_notes();
+        let total = self.capture.dropped_frames();
+        if self.settling() {
+            self.forgiven_dropped += total.saturating_sub(self.seen_dropped);
+        }
+        self.seen_dropped = total;
         self.check_latched_failure()?;
-        let dropped = self
-            .capture
-            .dropped_frames()
-            .saturating_sub(self.initial_dropped);
+        let dropped = self.dropped_frames();
         if dropped > 0 && !self.tolerant {
             return Err(format!(
                 "Audio capture dropped {dropped} frames; recording is incomplete."
@@ -1060,8 +1125,8 @@ impl AudioTest {
         let (tx, wake) = std::sync::mpsc::sync_channel(1);
         let plan = AudioPlan::for_session(options, None);
         let reporter = AudioReporter::new(plan.idle_states());
-        let audio =
-            RecordingAudio::start(plan, tx, false)?.ok_or("Enable an audio source before testing.")?;
+        let audio = RecordingAudio::start(plan, tx, false)?
+            .ok_or("Enable an audio source before testing.")?;
         let path = directory.join(format!("Clipper_AudioTest_{}.wav", qpc_now_ticks()));
         let file = std::fs::OpenOptions::new()
             .write(true)

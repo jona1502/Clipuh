@@ -216,7 +216,7 @@ pub enum FailureKind {
     EncoderFailure,
     /// Unsupported hardware, format or settings: retrying cannot help.
     Configuration,
-    /// Anything else (audio device lost, buffer error, clock gap): no retry.
+    /// Anything else (buffer error, audio sink failure): no retry.
     Other,
 }
 
