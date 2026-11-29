@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -31,26 +32,25 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent,
+    WaitForMultipleObjects,
 };
 use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::PWSTR;
 use windows_core::{HRESULT, Interface, implement};
 
-use super::endpoint::loopback_source;
-use super::stream::{OpenedStream, OwnedHandle, RETRY_POLL, StreamSource, init_capture_client};
+use super::endpoint::selected_loopback_source;
+use super::stream::{OpenedStream, OwnedHandle, StreamSource, init_capture_client};
+use crate::parts::PartKind;
 use crate::types::{AudioCapabilities, AudioError, ProcessTarget};
 
 /// First Windows build with process loopback (Windows 11 / Server 2022).
 const MIN_PROCESS_LOOPBACK_BUILD: u32 = 20_348;
 /// Upper bound for the asynchronous activation.
 const ACTIVATION_TIMEOUT_MS: u32 = 5_000;
-/// Minimum spacing of process-table scans in `needs_reopen`.
+/// Minimum spacing of liveness checks of a stream without an exit handle.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
-/// Poll spacing while an exclude stream still captures the full mix because
-/// its target is not running: short, so the switch to exclusion (and with it
-/// the end of any overlap with the target's own track) comes quickly.
-const FALLBACK_POLL: Duration = Duration::from_millis(250);
 
 /// OS build number from `RtlGetVersion` (not subject to manifest shimming,
 /// unlike `GetVersionEx`). Cached. `0` when the call fails.
@@ -92,7 +92,9 @@ pub fn process_loopback_supported() -> bool {
 /// Discord runs many `Discord.exe` processes; the voice engine lives in a
 /// child, so the root (whose process tree includes the children) is used with
 /// `INCLUDE_TARGET_PROCESS_TREE`. With several roots the one with the most
-/// direct same-exe children wins, then the lowest pid.
+/// direct same-exe children wins, then the lowest pid. Capture does not use
+/// this: an application source captures EVERY root
+/// ([`crate::desktop::roots_of_exe`]).
 pub fn find_process(target: &ProcessTarget) -> Option<u32> {
     match target {
         ProcessTarget::Pid(pid) => is_alive(*pid).then_some(*pid),
@@ -379,38 +381,164 @@ fn open_exit_handle(pid: u32) -> Result<Option<OwnedHandle>, AudioError> {
     Ok(Some(handle))
 }
 
-fn describe(target: &ProcessTarget, pid: u32) -> String {
-    match target {
-        ProcessTarget::Executable(name) => format!("{name} (pid {pid})"),
-        ProcessTarget::Pid(_) => format!("process {pid}"),
+/// How a process loopback stream relates to its process tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartMode {
+    /// Only this process tree.
+    Include,
+    /// Everything except this process tree (system-wide).
+    Exclude,
+}
+
+impl PartMode {
+    fn loopback(self) -> PROCESS_LOOPBACK_MODE {
+        match self {
+            Self::Include => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            Self::Exclude => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        }
     }
 }
 
-fn target_label(target: &ProcessTarget) -> String {
-    match target {
-        ProcessTarget::Executable(name) => name.clone(),
-        ProcessTarget::Pid(pid) => format!("process {pid}"),
+/// Decides whether the process behind a pid is still the one that was
+/// planned (a pid can be reused by another program once its process has
+/// exited).
+///
+/// - `expected`: the executable the process had when it was planned;
+/// - `latched`: creation time of the process seen by the first open of this
+///   source; later opens must see the same one;
+/// - `actual` / `created`: what the process behind the pid is now (`None`:
+///   unknown, which never disproves anything).
+fn check_identity(
+    expected: Option<&str>,
+    latched: &mut Option<u64>,
+    actual: Option<&str>,
+    created: Option<u64>,
+) -> Result<(), String> {
+    if let (Some(expected), Some(actual)) = (expected, actual)
+        && !expected.eq_ignore_ascii_case(actual)
+    {
+        return Err(format!("the process is now {actual}, not {expected}"));
     }
+    if let Some(created) = created {
+        match latched {
+            Some(first) if *first != created => {
+                return Err("the process id was reused by another process".to_owned());
+            }
+            Some(_) => {}
+            None => *latched = Some(created),
+        }
+    }
+    Ok(())
 }
 
-/// Opens the exit handle first (and verifies the process is alive), then
-/// activates for that pid and uses the handle as the stream's reopen signal.
-fn open_process_stream(
-    target: &ProcessTarget,
+/// Executable file name of the process behind `handle`.
+fn image_name(handle: &OwnedHandle) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is valid for `len` u16s; `len` is updated to the written
+    // length; the handle is a valid process handle.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit(['\\', '/']).next().map(str::to_owned)
+}
+
+/// Creation time of the process behind `handle`, in 100 ns units.
+fn creation_time(handle: &OwnedHandle) -> Option<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: valid process handle and out pointers.
+    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Process loopback of one fixed process id, INCLUDE or EXCLUDE. The id is
+/// never trusted blindly: before activating, the process behind it is
+/// checked to still be the planned one ([`check_identity`]), through the
+/// handle that stays open until the stream ends, so the id cannot be reused
+/// in between.
+struct PidSource {
     pid: u32,
-    mode: PROCESS_LOOPBACK_MODE,
-    channels: u16,
-    stop: Option<&OwnedHandle>,
-) -> Result<OpenedStream, AudioError> {
-    let exit = open_exit_handle(pid)?;
-    let client = activate_process_client(pid, mode, stop)?;
-    let mut stream = init_capture_client(client, channels, true, describe(target, pid))?;
-    stream.reopen = exit;
-    Ok(stream)
+    /// Executable of the planned process (`None`: a bare pid target, only
+    /// its creation time is held to).
+    exe: Option<String>,
+    mode: PartMode,
+    stop: Option<OwnedHandle>,
+    created: Option<u64>,
+    watch: LivenessWatch,
+}
+
+impl PidSource {
+    fn verify(&mut self, exit: Option<&OwnedHandle>) -> Result<(), AudioError> {
+        let by_table = || {
+            process_table()
+                .into_iter()
+                .find(|entry| entry.pid == self.pid)
+                .map(|entry| entry.exe)
+        };
+        let (actual, created) = match exit {
+            Some(handle) => (image_name(handle).or_else(by_table), creation_time(handle)),
+            // A protected process cannot be opened: the process table is
+            // the best there is (a small window remains).
+            None => (by_table(), None),
+        };
+        if self.exe.is_some() && actual.is_none() {
+            return Err(AudioError::SourceUnavailable(format!(
+                "process {} is not running",
+                self.pid
+            )));
+        }
+        check_identity(
+            self.exe.as_deref(),
+            &mut self.created,
+            actual.as_deref(),
+            created,
+        )
+        .map_err(|reason| AudioError::SourceUnavailable(format!("process {}: {reason}", self.pid)))
+    }
+
+    fn description(&self) -> String {
+        match &self.exe {
+            Some(exe) => format!("{exe} (pid {})", self.pid),
+            None => format!("process {}", self.pid),
+        }
+    }
+}
+
+impl StreamSource for PidSource {
+    fn open(&mut self, channels: u16) -> Result<OpenedStream, AudioError> {
+        // Opened first and kept: while it is open the id cannot be reused.
+        let exit = open_exit_handle(self.pid)?;
+        self.verify(exit.as_ref())?;
+        let client = activate_process_client(self.pid, self.mode.loopback(), self.stop.as_ref())?;
+        let mut stream = init_capture_client(client, channels, true, self.description())?;
+        self.watch.arm(self.pid, exit.is_some());
+        stream.reopen = exit;
+        Ok(stream)
+    }
+
+    fn needs_reopen(&mut self) -> bool {
+        self.watch.changed(&ProcessTarget::Pid(self.pid))
+    }
+
+    fn set_stop_handle(&mut self, stop: OwnedHandle) {
+        self.stop = Some(stop);
+    }
 }
 
 /// Fallback liveness check for a stream without an exit handle: about once a
-/// second, re-resolves the target and reports a change of the running pid.
+/// second, reports that the process is gone.
 #[derive(Default)]
 struct LivenessWatch {
     /// Pid being streamed; `None` while no handle-less stream is active.
@@ -440,146 +568,102 @@ impl LivenessWatch {
     }
 }
 
-struct IncludeSource {
-    target: ProcessTarget,
-    stop: Option<OwnedHandle>,
-    watch: LivenessWatch,
+/// Captures the process tree of one fixed pid (`ProcessTarget::Pid`): lost
+/// for good when the process exits, and never another program that reuses
+/// the id.
+pub(crate) fn pid_source(pid: u32) -> Box<dyn StreamSource> {
+    part_source_of(pid, None, PartMode::Include)
 }
 
-impl StreamSource for IncludeSource {
-    fn open(&mut self, channels: u16) -> Result<OpenedStream, AudioError> {
-        let Some(pid) = find_process(&self.target) else {
-            return Err(AudioError::SourceUnavailable(format!(
-                "{} is not running",
-                target_label(&self.target)
-            )));
-        };
-        let stream = open_process_stream(
-            &self.target,
-            pid,
-            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-            channels,
-            self.stop.as_ref(),
-        )?;
-        self.watch.arm(pid, stream.reopen.is_some());
-        Ok(stream)
-    }
-
-    fn needs_reopen(&mut self) -> bool {
-        self.watch.changed(&self.target)
-    }
-
-    fn set_stop_handle(&mut self, stop: OwnedHandle) {
-        self.stop = Some(stop);
-    }
-}
-
-struct ExcludeSource {
-    target: ProcessTarget,
-    stop: Option<OwnedHandle>,
-    /// Endpoint loopback (follows default-device changes) used while the
-    /// target is not running; `Some` exactly while in fallback mode.
-    fallback: Option<Box<dyn StreamSource>>,
-    last_scan: Option<Instant>,
-    watch: LivenessWatch,
-}
-
-impl ExcludeSource {
-    /// Full mix through endpoint loopback (the target is not running).
-    fn open_fallback(&mut self, channels: u16) -> Result<OpenedStream, AudioError> {
-        self.watch = LivenessWatch::default();
-        self.fallback
-            .get_or_insert_with(loopback_source)
-            .open(channels)
-    }
-}
-
-impl StreamSource for ExcludeSource {
-    fn open(&mut self, channels: u16) -> Result<OpenedStream, AudioError> {
-        self.last_scan = Some(Instant::now());
-        let Some(pid) = find_process(&self.target) else {
-            return self.open_fallback(channels);
-        };
-        // Drops the endpoint follower (on this COM thread) if any.
-        self.fallback = None;
-        match open_process_stream(
-            &self.target,
-            pid,
-            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-            channels,
-            self.stop.as_ref(),
-        ) {
-            Ok(stream) => {
-                self.watch.arm(pid, stream.reopen.is_some());
-                Ok(stream)
-            }
-            // The target exited between the scan and the activation: the
-            // remainder is the full mix again. Reporting the track as lost
-            // would fail a manual recording over a normal game exit.
-            Err(AudioError::SourceUnavailable(_)) => self.open_fallback(channels),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn needs_reopen(&mut self) -> bool {
-        if self.fallback.is_none() {
-            return self.watch.changed(&self.target);
-        }
-        let now = Instant::now();
-        if self
-            .last_scan
-            .is_some_and(|t| now.duration_since(t) < FALLBACK_POLL)
-        {
-            return false;
-        }
-        self.last_scan = Some(now);
-        find_process(&self.target).is_some()
-    }
-
-    fn poll_interval(&self) -> Duration {
-        if self.fallback.is_some() {
-            FALLBACK_POLL
-        } else {
-            RETRY_POLL
-        }
-    }
-
-    fn set_stop_handle(&mut self, stop: OwnedHandle) {
-        self.stop = Some(stop);
-    }
-}
-
-/// Captures only the target's process tree; survives restarts of
-/// `ProcessTarget::Executable` targets.
-pub(crate) fn include_source(target: ProcessTarget) -> Box<dyn StreamSource> {
-    Box::new(IncludeSource {
-        target,
+fn part_source_of(pid: u32, exe: Option<String>, mode: PartMode) -> Box<dyn StreamSource> {
+    Box::new(PidSource {
+        pid,
+        exe,
+        mode,
         stop: None,
+        created: None,
         watch: LivenessWatch::default(),
     })
 }
 
-/// Captures everything except the target's process tree. While the target is
-/// not running this is exactly the full mix, so it uses endpoint loopback and
-/// switches to exclude mode once the target appears.
-///
-/// Known window: the switch happens within about 250 ms (poll interval) plus
-/// the activation time after the target starts; if the target's own track
-/// opens first, its audio is in both tracks (and the mix) for that moment.
-pub(crate) fn exclude_source(target: ProcessTarget) -> Box<dyn StreamSource> {
-    Box::new(ExcludeSource {
-        target,
-        stop: None,
-        fallback: None,
-        last_scan: None,
-        watch: LivenessWatch::default(),
-    })
+/// The stream source of one part of a multi-stream track.
+pub(crate) fn part_source(kind: &PartKind) -> Box<dyn StreamSource> {
+    match kind {
+        PartKind::Include { pid, exe } => {
+            part_source_of(*pid, Some(exe.clone()), PartMode::Include)
+        }
+        PartKind::Exclude { pid, exe } => {
+            part_source_of(*pid, Some(exe.clone()), PartMode::Exclude)
+        }
+        PartKind::Endpoint { device } => selected_loopback_source(device.as_deref()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    /// A pid that another program took over is never captured.
+    #[test]
+    fn a_reused_pid_is_refused() {
+        let mut latched = None;
+        // Same executable (any case), first sight: accepted and latched.
+        assert!(check_identity(Some("App.exe"), &mut latched, Some("app.EXE"), Some(7)).is_ok());
+        assert_eq!(latched, Some(7));
+        // Same process again.
+        assert!(check_identity(Some("app.exe"), &mut latched, Some("app.exe"), Some(7)).is_ok());
+        // Another program under the same pid.
+        let error =
+            check_identity(Some("app.exe"), &mut latched, Some("other.exe"), Some(7)).unwrap_err();
+        assert!(error.contains("other.exe"), "{error}");
+        // The same executable started again under the same pid is another
+        // process: its creation time differs.
+        assert!(check_identity(Some("app.exe"), &mut latched, Some("app.exe"), Some(9)).is_err());
+    }
+
+    #[test]
+    fn unknown_identity_never_disproves_and_pid_targets_hold_to_the_creation_time() {
+        let mut latched = None;
+        assert!(check_identity(Some("app.exe"), &mut latched, None, None).is_ok());
+        assert_eq!(latched, None);
+        // A bare pid target has no executable: only the creation time counts.
+        assert!(check_identity(None, &mut latched, Some("x.exe"), Some(5)).is_ok());
+        assert!(check_identity(None, &mut latched, Some("y.exe"), Some(5)).is_ok());
+        assert!(check_identity(None, &mut latched, Some("y.exe"), Some(6)).is_err());
+    }
+
+    /// Our own process: its image name and creation time are readable and
+    /// stable, and the identity check accepts it only under its own name.
+    #[test]
+    fn the_identity_of_a_live_process_is_read_from_its_handle() {
+        let handle = open_exit_handle(std::process::id())
+            .expect("own process")
+            .expect("own process can be opened");
+        let name = image_name(&handle).expect("image name");
+        let exe = std::env::current_exe().unwrap();
+        assert!(
+            name.eq_ignore_ascii_case(exe.file_name().unwrap().to_str().unwrap()),
+            "{name}"
+        );
+        let created = creation_time(&handle).expect("creation time");
+        assert_eq!(creation_time(&handle), Some(created));
+        assert!(created > 0);
+        let mut source = PidSource {
+            pid: std::process::id(),
+            exe: Some("not-this-program.exe".into()),
+            mode: PartMode::Include,
+            stop: None,
+            created: None,
+            watch: LivenessWatch::default(),
+        };
+        assert!(matches!(
+            source.verify(Some(&handle)),
+            Err(AudioError::SourceUnavailable(_))
+        ));
+        source.exe = Some(name);
+        assert!(source.verify(Some(&handle)).is_ok());
+    }
 
     #[test]
     fn capabilities_reports_build() {
@@ -678,9 +762,9 @@ mod tests {
             ])
             .spawn()
             .unwrap();
-        let target = ProcessTarget::Pid(child.id());
-        let mut inc = include_source(target.clone());
-        let mut exc = exclude_source(target);
+        let pid = child.id();
+        let mut inc = part_source_of(pid, None, PartMode::Include);
+        let mut exc = part_source_of(pid, None, PartMode::Exclude);
         let a = inc.open(2);
         let b = exc.open(2);
         let (a, b) = match (a, b) {

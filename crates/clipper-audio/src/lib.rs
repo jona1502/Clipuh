@@ -16,6 +16,7 @@ pub mod gate;
 pub mod live;
 pub mod mix;
 pub mod mixer;
+pub mod parts;
 pub mod ring;
 pub mod routing;
 pub mod timeline;

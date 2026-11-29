@@ -379,7 +379,7 @@ mod tests {
         );
         assert!(matches!(
             change.added[0].planned.stream,
-            crate::routing::StreamPlan::DesktopComposite(_)
+            crate::routing::StreamPlan::DesktopRemainder { .. }
         ));
         assert_eq!(sources(&live), [1, 2, 3]);
     }

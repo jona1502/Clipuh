@@ -7,17 +7,28 @@
 //!
 //! Tracks must be disjoint so separate tracks and the mixed output never
 //! contain a signal twice. Hence:
-//! - process sources: INCLUDE streams (need process loopback),
+//! - process sources: INCLUDE streams (need process loopback), one per root
+//!   process of the application, because an application can run several
+//!   independent instances (see [`crate::parts`]),
 //! - desktop with no separately captured process: endpoint loopback, labelled
 //!   "full mix",
-//! - desktop with exactly one separately captured process: EXCLUDE that one,
-//! - desktop with two or more: one exclusion cannot express it (the Windows
-//!   process loopback parameters take ONE target process id), so the desktop
-//!   remainder is composed instead: one INCLUDE stream per other process that
-//!   owns an audio session, summed in the mixer (see [`crate::desktop`]).
-//!   Subtracting signals is never attempted: loopback copies are not
-//!   sample-aligned.
+//! - desktop with one or more separately captured processes: a remainder
+//!   ([`StreamPlan::DesktopRemainder`]) that leaves out every root process of
+//!   those applications and honours the selected output device. What it
+//!   captures depends on what runs and is decided while capturing
+//!   ([`crate::desktop::remainder_plan`]): the endpoint loopback while the one
+//!   excluded application does not run, one EXCLUDE stream while it runs as
+//!   one process tree, otherwise one INCLUDE stream per other process that
+//!   owns an audio session (the Windows process loopback parameters take ONE
+//!   target process id, so "everything except two" cannot be expressed), summed
+//!   in the mixer. Subtracting signals is never attempted: loopback copies
+//!   are not sample-aligned.
 //! - microphones are independent devices, one track per distinct choice.
+//!
+//! A new instance of a separated application can be in both its own track and
+//! the desktop remainder, or in neither, until the remainder's next poll (a
+//! second, a quarter of a second while it captures the endpoint), as it was
+//! before the remainder followed every instance.
 
 use crate::types::{
     AudioCapabilities, AudioSelection, MicrophoneChoice, ProcessTarget, SourceRequestKind,
@@ -28,19 +39,19 @@ use crate::types::{
 pub enum StreamPlan {
     /// Loopback of a render device (`None` = default, follows default changes).
     EndpointLoopback(Option<String>),
-    /// Only this process tree.
+    /// Only this process tree. An executable has one stream per root
+    /// process; a pid is a single stream.
     ProcessInclude(ProcessTarget),
-    /// Everything except this process tree. Process loopback EXCLUDE is
-    /// system-wide, so the chosen output device is ignored for this stream.
-    /// While the target is not running the remainder equals the full mix, so
-    /// backends may capture endpoint loopback until the target appears.
-    ProcessExclude(ProcessTarget),
-    /// Everything except these process trees (two or more), composed from
-    /// per-process INCLUDE streams of every other process with an audio
-    /// session. System-wide like `ProcessExclude`. Audio that cannot be
+    /// Everything except the process trees of these applications (one or
+    /// more) on `device` (`None` follows the default). Audio that cannot be
     /// attributed to a separable process (see [`crate::desktop`]) is missing
-    /// from this track and reported, never captured twice.
-    DesktopComposite(Vec<ProcessTarget>),
+    /// from this track and reported, never captured twice. Process loopback
+    /// cannot be limited to a device, so a process that plays on several
+    /// devices is captured from all of them whenever its audio is included.
+    DesktopRemainder {
+        excluded: Vec<ProcessTarget>,
+        device: Option<String>,
+    },
     Microphone(MicrophoneChoice),
 }
 
@@ -49,7 +60,7 @@ impl StreamPlan {
     pub fn needs_process_loopback(&self) -> bool {
         matches!(
             self,
-            Self::ProcessInclude(_) | Self::ProcessExclude(_) | Self::DesktopComposite(_)
+            Self::ProcessInclude(_) | Self::DesktopRemainder { .. }
         )
     }
 }
@@ -157,16 +168,20 @@ pub fn plan(selection: &AudioSelection, caps: AudioCapabilities) -> RoutingPlan 
                     [target] => out.tracks.push(PlannedTrack {
                         source: id,
                         content: TrackContent::DesktopExcluding(app_name(target)),
-                        stream: StreamPlan::ProcessExclude((*target).clone()),
+                        stream: StreamPlan::DesktopRemainder {
+                            excluded: vec![(*target).clone()],
+                            device: device.clone(),
+                        },
                     }),
                     many => out.tracks.push(PlannedTrack {
                         source: id,
                         content: TrackContent::DesktopExcludingMany(
                             many.iter().map(|t| app_name(t)).collect(),
                         ),
-                        stream: StreamPlan::DesktopComposite(
-                            many.iter().map(|t| (*t).clone()).collect(),
-                        ),
+                        stream: StreamPlan::DesktopRemainder {
+                            excluded: many.iter().map(|t| (*t).clone()).collect(),
+                            device: device.clone(),
+                        },
                     }),
                 }
             }
@@ -272,19 +287,12 @@ mod tests {
                     remainders += 1;
                     assert!(includes.is_empty(), "full mix overlaps {includes:?}")
                 }
-                StreamPlan::ProcessExclude(excluded) => {
+                StreamPlan::DesktopRemainder { excluded, .. } => {
                     remainders += 1;
-                    assert!(
-                        includes.iter().all(|i| *i == excluded),
-                        "remainder excluding {excluded:?} overlaps {includes:?}"
-                    )
-                }
-                StreamPlan::DesktopComposite(excluded) => {
-                    remainders += 1;
-                    assert!(excluded.len() >= 2, "composite for {excluded:?}");
+                    assert!(!excluded.is_empty(), "remainder excluding nothing");
                     assert!(
                         includes.iter().all(|i| excluded.contains(i)),
-                        "composite excluding {excluded:?} overlaps {includes:?}"
+                        "remainder excluding {excluded:?} overlaps {includes:?}"
                     )
                 }
                 _ => {}
@@ -370,7 +378,10 @@ mod tests {
         );
         assert_eq!(
             plan.tracks[0].stream,
-            StreamPlan::ProcessExclude(exe("Discord.exe"))
+            StreamPlan::DesktopRemainder {
+                excluded: vec![exe("Discord.exe")],
+                device: None
+            }
         );
         assert_eq!(contents(&plan)[0].label(), "Desktop (without Discord.exe)");
         assert!(plan.warnings.is_empty());
@@ -404,7 +415,10 @@ mod tests {
         );
         assert_eq!(
             plan.tracks[0].stream,
-            StreamPlan::DesktopComposite(vec![exe("Spotify.exe"), exe("Discord.exe")])
+            StreamPlan::DesktopRemainder {
+                excluded: vec![exe("Spotify.exe"), exe("Discord.exe")],
+                device: None
+            }
         );
         assert_eq!(
             contents(&plan)[0].label(),
@@ -429,7 +443,10 @@ mod tests {
         assert_eq!(plan.tracks.len(), 4);
         assert_eq!(
             plan.tracks[1].stream,
-            StreamPlan::DesktopComposite(vec![exe("a.exe"), exe("b.exe")])
+            StreamPlan::DesktopRemainder {
+                excluded: vec![exe("a.exe"), exe("b.exe")],
+                device: None
+            }
         );
         assert_disjoint(&plan);
     }
@@ -464,7 +481,10 @@ mod tests {
         // The app track keeps running; the desktop changes shape.
         assert_eq!(d.remove, [0]);
         assert_eq!(d.add.iter().map(|t| t.source).collect::<Vec<_>>(), [1, 3]);
-        assert!(matches!(d.add[0].stream, StreamPlan::DesktopComposite(_)));
+        assert!(matches!(
+            d.add[0].stream,
+            StreamPlan::DesktopRemainder { .. }
+        ));
     }
 
     #[test]
@@ -600,6 +620,105 @@ mod tests {
                 assert_disjoint(&plan(&sel(sources), caps));
             }
         }
+    }
+
+    /// The remainder honours the selected output device (EXCLUDE used to
+    /// ignore it); without an excluded app the plan stays the plain
+    /// endpoint loopback.
+    #[test]
+    fn the_selected_device_follows_into_the_remainder() {
+        let remainder =
+            |device: Option<&str>, excluded: Vec<ProcessTarget>| StreamPlan::DesktopRemainder {
+                excluded,
+                device: device.map(str::to_owned),
+            };
+        let one = plan(
+            &sel(vec![desktop(1, Some("dev")), app(2, "Discord.exe")]),
+            SUPPORTED,
+        );
+        assert_eq!(
+            one.tracks[0].stream,
+            remainder(Some("dev"), vec![exe("Discord.exe")])
+        );
+        assert_eq!(
+            contents(&one)[0],
+            TrackContent::DesktopExcluding("Discord.exe".into())
+        );
+        let two = plan(
+            &sel(vec![
+                desktop(1, Some("dev")),
+                app(2, "a.exe"),
+                app(3, "b.exe"),
+            ]),
+            SUPPORTED,
+        );
+        assert_eq!(
+            two.tracks[0].stream,
+            remainder(Some("dev"), vec![exe("a.exe"), exe("b.exe")])
+        );
+        let alone = plan(&sel(vec![desktop(1, Some("dev"))]), SUPPORTED);
+        assert_eq!(
+            alone.tracks[0].stream,
+            StreamPlan::EndpointLoopback(Some("dev".into()))
+        );
+        for stream in [&one.tracks[0].stream, &two.tracks[0].stream] {
+            assert!(stream.needs_process_loopback());
+        }
+        assert!(!alone.tracks[0].stream.needs_process_loopback());
+    }
+
+    #[test]
+    fn pid_targets_are_excluded_by_pid() {
+        let plan = plan(
+            &sel(vec![
+                desktop(1, None),
+                SourceRequest {
+                    id: 2,
+                    kind: SourceRequestKind::Process(ProcessTarget::Pid(42)),
+                },
+            ]),
+            SUPPORTED,
+        );
+        assert_eq!(
+            plan.tracks[0].stream,
+            StreamPlan::DesktopRemainder {
+                excluded: vec![ProcessTarget::Pid(42)],
+                device: None
+            }
+        );
+        assert_eq!(
+            plan.tracks[1].stream,
+            StreamPlan::ProcessInclude(ProcessTarget::Pid(42))
+        );
+    }
+
+    /// A changed output device or exclusion list restarts only the desktop
+    /// track; an unrelated application keeps capturing.
+    #[test]
+    fn diff_changed_remainder_device_restarts_only_the_remainder() {
+        let before = plan(
+            &sel(vec![desktop(1, Some("a")), app(2, "x.exe")]),
+            SUPPORTED,
+        );
+        let device = plan(
+            &sel(vec![desktop(1, Some("b")), app(2, "x.exe")]),
+            SUPPORTED,
+        );
+        let d = diff(&before.tracks, &device);
+        assert_eq!((d.remove.as_slice(), d.add.len()), (&[0][..], 1));
+        assert_eq!(d.add[0].source, 1);
+        let exclusion = plan(
+            &sel(vec![
+                desktop(1, Some("a")),
+                app(2, "x.exe"),
+                app(3, "y.exe"),
+            ]),
+            SUPPORTED,
+        );
+        let d = diff(&before.tracks, &exclusion);
+        assert_eq!(d.remove, [0]);
+        assert_eq!(d.add.iter().map(|t| t.source).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(diff(&before.tracks, &before), RoutingDiff::default());
     }
 
     #[test]
