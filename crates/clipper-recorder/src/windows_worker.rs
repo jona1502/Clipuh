@@ -435,9 +435,8 @@ impl Worker<'_> {
                     replay.set_duration(duration);
                 }
             }
-            // Gain and noise gate settings are live. Enabling, disabling, adding or removing
-            // sources applies to the next session: the track topology of a
-            // file or replay buffer cannot change while it records.
+            // Gain and noise gate settings are live, and so is everything
+            // about the sources of an instant replay (see `SetAudioSources`).
             RecorderCommand::SetAudioGain {
                 source,
                 gain_percent,
@@ -464,12 +463,13 @@ impl Worker<'_> {
                 }
             }
             RecorderCommand::SetAudioSources(options) => {
-                // Only instant replay applies source changes live; a manual
-                // recording or audio test keeps its sources until it ends.
-                if let Some(replay) = &mut self.replay
-                    && let Some(states) = replay.reconfigure_audio(&options)
-                {
-                    crate::emit(self.endpoint, RecorderEvent::AudioSources(states));
+                // Instant replay applies source changes and the separate-tracks
+                // setting live, also when it started without any source; a
+                // manual recording or audio test keeps its sources and its
+                // track layout until it ends (the file's track list cannot
+                // change while it is written).
+                if let Some(replay) = &mut self.replay {
+                    replay.reconfigure_audio(&options);
                 }
             }
             RecorderCommand::SaveReplay => self.save_replay(),
@@ -1415,6 +1415,32 @@ mod tests {
         update_replay_options(&mut options, &RecorderCommand::SaveReplay);
         update_replay_options(&mut options, &RecorderCommand::StopReplay);
         assert_eq!(options, before);
+    }
+
+    /// The separate-tracks toggle is part of what an automatic restart starts
+    /// with: flipping it alone (no source change) is stored like any change.
+    #[test]
+    fn replay_restart_options_keep_the_separate_tracks_toggle() {
+        let mut options = replay_options();
+        assert!(options.recording.audio.separate_tracks);
+        let mut audio = options.recording.audio.clone();
+        audio.separate_tracks = false;
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioSources(audio.clone()),
+        );
+        assert!(!options.recording.audio.separate_tracks);
+        assert_eq!(options.recording.audio.sources, audio.sources);
+        // A gain change later keeps the toggle.
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioGain {
+                source: 1,
+                gain_percent: 50,
+            },
+        );
+        assert!(!options.recording.audio.separate_tracks);
+        assert_eq!(options.recording.audio.sources[0].gain_percent, 50);
     }
 
     #[test]

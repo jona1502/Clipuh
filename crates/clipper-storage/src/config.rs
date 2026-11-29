@@ -498,6 +498,11 @@ pub struct AudioSettings {
     /// Mixer order is vec order.
     #[serde(deserialize_with = "lenient_sources")]
     pub sources: Vec<AudioSourceSettings>,
+    /// High-water mark: no source id above it was ever handed out, so a
+    /// deleted source's id is never reused (live tracks and saved clips key on
+    /// it). Missing in older files; loading raises it to the highest id.
+    /// Older app versions ignore the unknown key.
+    last_source_id: u32,
     // Legacy keys: read for migration, never written. `game` and `discord`
     // were "future preference" flags that never captured anything, so they do
     // not become sources (that would silently start recording new audio).
@@ -537,6 +542,7 @@ impl Default for AudioSettings {
                 source(1, AudioSourceType::Desktop),
                 source(2, AudioSourceType::Microphone),
             ],
+            last_source_id: 2,
             input_device: None,
             output_device: None,
             microphone_gain_percent: None,
@@ -550,12 +556,27 @@ impl Default for AudioSettings {
 }
 
 impl AudioSettings {
-    pub fn next_source_id(&self) -> u32 {
-        self.sources
+    /// Id for a new source: greater than every id ever used, and it raises
+    /// the mark. The caller must add the row (and persist) to keep it.
+    ///
+    /// Only when a hand-edited mark sits at `u32::MAX` (nothing above it
+    /// exists) does it fall back to the lowest unused id; the row limit
+    /// guarantees one.
+    pub fn allocate_source_id(&mut self) -> u32 {
+        self.last_source_id = self
+            .sources
             .iter()
             .map(|s| s.id)
-            .max()
-            .map_or(1, |id| id + 1)
+            .fold(self.last_source_id, u32::max);
+        match self.last_source_id.checked_add(1) {
+            Some(id) => {
+                self.last_source_id = id;
+                id
+            }
+            None => (1..=u32::MAX)
+                .find(|id| self.sources.iter().all(|s| s.id != *id))
+                .unwrap_or(u32::MAX),
+        }
     }
 
     /// Id of an existing row capturing the same audio.
@@ -648,10 +669,17 @@ impl AudioSettings {
             ];
             self.clear_legacy();
         }
+        let rows = std::mem::take(&mut self.sources);
+        self.last_source_id = rows
+            .iter()
+            .map(|row| row.id)
+            .fold(self.last_source_id, u32::max);
         let mut kept: Vec<AudioSourceSettings> = Vec::new();
-        for mut row in std::mem::take(&mut self.sources) {
+        for mut row in rows {
             row.gain_percent = row.gain_percent.min(MAX_AUDIO_GAIN_PERCENT);
             row.noise_gate = row.noise_gate.sanitized();
+            // Rows with a repeated id stay dropped: keeping one could start
+            // recording audio the user never had active.
             let invalid = kept.iter().any(|k| k.id == row.id)
                 || row.recording_target().is_none()
                 || find_duplicate(&kept, row.kind, row.target.as_deref()).is_some();
@@ -1552,15 +1580,48 @@ mod tests {
             [62_160_000, 124_320_000, 248_640_000, 621_600_000]
         );
         assert_eq!(projection.replay_duration_seconds, 60);
+        // The replay buffer always holds the mix plus four reserve tracks
+        // (16 Mbps + 5 x 192 kbps for 60 s), whatever the sources are; a saved
+        // clip (`sizes`) holds only the tracks that were used.
+        assert_eq!(projection.replay_audio_tracks, 5);
+        assert_eq!(projection.replay_audio_bps, 960_000);
         assert_eq!(
             projection.replay,
             clipper_core::storage_estimate::HybridEstimate {
-                total_bytes: 124_320_000,
+                total_bytes: 127_200_000,
                 ram_budget_bytes: 67_108_864,
                 estimated_ram_bytes: 67_108_864,
-                estimated_ssd_bytes: 57_211_136,
+                estimated_ssd_bytes: 60_091_136,
             }
         );
+    }
+
+    /// The buffer's audio cost does not depend on the sources or on separate
+    /// tracks (silence is encoded into every reserve track); the estimates of
+    /// a clip or a manual recording follow the tracks that are written.
+    #[test]
+    fn replay_buffer_estimate_counts_five_tracks_and_clips_only_written_ones() {
+        for (desktop, microphone, separate_tracks, clip_tracks) in [
+            (false, false, true, 0),
+            (true, true, false, 1),
+            (false, true, true, 2),
+            (true, true, true, 3),
+        ] {
+            let mut config = AppConfig::default();
+            config.audio.sources[0].enabled = desktop;
+            config.audio.sources[1].enabled = microphone;
+            config.audio.separate_tracks = separate_tracks;
+            let projection = config.storage_projection().expect("projects");
+            assert_eq!(projection.audio_tracks, clip_tracks);
+            assert_eq!(projection.audio_bps, u64::from(clip_tracks) * 192_000);
+            assert_eq!(projection.replay_audio_tracks, 5);
+            assert_eq!(projection.replay_audio_bps, 960_000);
+            assert_eq!(projection.replay.total_bytes, 127_200_000);
+            assert_eq!(
+                projection.sizes[1],
+                (16_000_000 + projection.audio_bps) * 60 / 8
+            );
+        }
     }
 
     #[test]
@@ -2036,11 +2097,13 @@ target = "b"
     }
 
     #[test]
-    fn duplicate_of_and_next_source_id() {
+    fn duplicate_of_and_allocate_source_id() {
         let mut audio = AudioSettings::default();
-        assert_eq!(audio.next_source_id(), 3);
+        assert_eq!(audio.allocate_source_id(), 3);
+        let mut audio = AudioSettings::default();
         audio.sources.clear();
-        assert_eq!(audio.next_source_id(), 1);
+        // The mark outlives the rows: ids 1 and 2 were used before.
+        assert_eq!(audio.allocate_source_id(), 3);
         let mut audio = AudioSettings::default();
         assert_eq!(audio.duplicate_of(AudioSourceType::Desktop, None), Some(1));
         assert_eq!(
@@ -2065,7 +2128,139 @@ target = "b"
             None
         );
         assert_eq!(audio.duplicate_of(AudioSourceType::Game, None), Some(4));
-        assert_eq!(audio.next_source_id(), 5);
+        assert_eq!(audio.allocate_source_id(), 5);
+    }
+
+    fn add_source(audio: &mut AudioSettings, kind: AudioSourceType, target: Option<&str>) -> u32 {
+        let id = audio.allocate_source_id();
+        audio.sources.push(source(id, kind, target));
+        id
+    }
+
+    fn ids(audio: &AudioSettings) -> Vec<u32> {
+        audio.sources.iter().map(|s| s.id).collect()
+    }
+
+    #[test]
+    fn deleted_highest_source_id_is_not_reused() {
+        let mut audio = AudioSettings::default();
+        let a = add_source(&mut audio, AudioSourceType::Game, None);
+        assert_eq!(a, 3);
+        audio.sources.retain(|s| s.id != a);
+        let b = add_source(&mut audio, AudioSourceType::Application, Some("x.exe"));
+        assert_eq!(b, 4);
+    }
+
+    #[test]
+    fn source_id_mark_survives_save_and_load() {
+        let mut config = AppConfig::default();
+        let a = add_source(&mut config.audio, AudioSourceType::Game, None);
+        config.audio.sources.retain(|s| s.id != a);
+        let dir = TestDir::new();
+        let path = dir.path("settings.toml");
+        config.save_to(&path).expect("save");
+        let mut loaded = AppConfig::load_from(&path).expect("load");
+        assert_eq!(ids(&loaded.audio), vec![1, 2]);
+        assert_eq!(loaded.audio.allocate_source_id(), a + 1);
+    }
+
+    #[test]
+    fn old_file_without_mark_starts_at_highest_id() {
+        let mut config = load_toml(
+            r#"
+[[audio.sources]]
+id = 7
+kind = "game"
+[[audio.sources]]
+id = 3
+kind = "desktop"
+"#,
+        );
+        assert_eq!(config.audio.allocate_source_id(), 8);
+        let mut config = load_toml(
+            "[audio]
+separate_tracks = true
+",
+        );
+        let max = config.audio.sources.iter().map(|s| s.id).max().unwrap_or(0);
+        assert!(config.audio.allocate_source_id() > max);
+    }
+
+    #[test]
+    fn file_with_unknown_keys_still_loads() {
+        // Older versions ignore the new key the same way.
+        let config = load_toml(
+            "[audio]
+last_source_id = 5
+future_key = 1
+",
+        );
+        assert_eq!(ids(&config.audio), [1, 2]);
+    }
+
+    #[test]
+    fn repeated_id_rows_stay_dropped_and_the_mark_covers_them() {
+        // A dropped enabled microphone must not start recording after an
+        // update, and its id (and that of any other dropped row) stays used.
+        let config = load_toml(
+            r#"
+[audio]
+last_source_id = 3
+[[audio.sources]]
+id = 4
+kind = "game"
+[[audio.sources]]
+id = 4
+kind = "microphone"
+[[audio.sources]]
+id = 12
+kind = "application"
+"#,
+        );
+        assert_eq!(ids(&config.audio), [4]);
+        let mut audio = config.audio;
+        assert_eq!(audio.allocate_source_id(), 13);
+    }
+
+    #[test]
+    fn extreme_mark_never_overflows_or_duplicates() {
+        let text = r#"
+[audio]
+last_source_id = 4294967295
+[[audio.sources]]
+id = 4294967295
+kind = "game"
+[[audio.sources]]
+id = 4294967295
+kind = "desktop"
+"#;
+        let mut config = load_toml(text);
+        let mut seen = ids(&config.audio);
+        assert_eq!(seen, [u32::MAX]);
+        for _ in 0..3 {
+            let id = config.audio.allocate_source_id();
+            assert!(!seen.contains(&id) && id != 0);
+            seen.push(id);
+            config.audio.sources.push(source(
+                id,
+                AudioSourceType::Application,
+                Some(&format!("{id}.exe")),
+            ));
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), seen.len());
+        // Max id row without a mark loads too.
+        let mut config = load_toml(
+            r#"
+[[audio.sources]]
+id = 4294967295
+kind = "game"
+"#,
+        );
+        let id = config.audio.allocate_source_id();
+        assert!(id != u32::MAX && id != 0);
     }
 
     #[test]
@@ -2091,10 +2286,11 @@ target = "b"
         config.audio.sources[0].target = Some("render-endpoint-id".into());
         config.audio.sources[0].enabled = false;
         config.audio.sources[1].gain_percent = 50;
-        config
-            .audio
-            .sources
-            .push(source(3, AudioSourceType::Application, Some("Game.exe")));
+        add_source(
+            &mut config.audio,
+            AudioSourceType::Application,
+            Some("Game.exe"),
+        );
         config.save_to(&path).unwrap();
         let restored = AppConfig::load_from(&path).unwrap();
         assert_eq!(restored, config);

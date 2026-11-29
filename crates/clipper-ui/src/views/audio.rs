@@ -190,8 +190,34 @@ fn capturing_note(status: Option<&AudioSourceStatus>) -> Option<String> {
     }
 }
 
-/// Whether the enabled set differs from what the running session captures.
-fn topology_pending(enabled_ids: &[u32], running: &[AudioSourceState]) -> bool {
+/// How the running session takes changes of the audio sources and of the
+/// separate-tracks setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioSession {
+    /// Nothing runs, or an instant replay: changes apply right away (a replay
+    /// adds, removes and retargets sources and moves them between its tracks
+    /// without restarting, also when it started without any source).
+    Live,
+    /// A manual recording or the audio test: its sources and track layout
+    /// are fixed until it ends. `separate` is the setting it started with.
+    Fixed { separate: bool },
+}
+
+/// Whether the settings differ from what a session that keeps its sources
+/// and track layout captures: another set of sources or another
+/// separate-tracks setting. Never for a session that applies changes live.
+fn topology_pending(
+    enabled_ids: &[u32],
+    separate: bool,
+    running: &[AudioSourceState],
+    session: AudioSession,
+) -> bool {
+    let AudioSession::Fixed {
+        separate: started_with,
+    } = session
+    else {
+        return false;
+    };
     if running.is_empty() {
         return false;
     }
@@ -199,7 +225,21 @@ fn topology_pending(enabled_ids: &[u32], running: &[AudioSourceState]) -> bool {
     let mut b: Vec<u32> = running.iter().map(|s| s.source).collect();
     a.sort_unstable();
     b.sort_unstable();
-    a != b
+    a != b || started_with != separate
+}
+
+/// The note under the mixer title while changes wait for the next session.
+fn pending_hint(session: AudioSession) -> &'static str {
+    match session {
+        AudioSession::Live => "Applied while instant replay runs.",
+        AudioSession::Fixed { .. } => "Applies to the next recording.",
+    }
+}
+
+/// The command that hands the enabled sources and the separate-tracks setting
+/// to the recorder.
+fn sources_command(audio: &clipper_storage::AudioSettings) -> RecorderCommand {
+    RecorderCommand::SetAudioSources(audio.recording_options())
 }
 
 fn gain_to_value(percent: u16) -> f32 {
@@ -493,12 +533,31 @@ impl ClipperWindow {
 
     // rows
 
-    /// Sends the enabled sources to the recorder. A running instant replay
-    /// applies them live; otherwise the recorder ignores the command and the
-    /// next session uses the saved settings.
+    /// Sends the enabled sources and the separate-tracks setting to the
+    /// recorder. A running instant replay applies them live; otherwise the
+    /// recorder ignores the command and the next session uses the saved
+    /// settings.
     fn audio_sources_changed(&mut self) {
-        let options = self.config.audio.recording_options();
-        self.send(RecorderCommand::SetAudioSources(options));
+        self.send(sources_command(&self.config.audio));
+    }
+
+    /// The separate-tracks toggle (mixer card and settings): saved, and sent
+    /// like a change of the sources, so a running replay moves its sources
+    /// between the mix and its isolated tracks right away.
+    pub(super) fn set_separate_tracks(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.audio.separate_tracks = on;
+        self.persist_config(cx);
+        self.audio_sources_changed();
+        cx.notify();
+    }
+
+    /// How the running session takes changes (see [`AudioSession`]).
+    fn audio_session(&self) -> AudioSession {
+        let fixed = self.recording.phase != crate::state::Phase::Idle || self.audio_testing;
+        match self.audio_fixed_separate {
+            Some(separate) if fixed => AudioSession::Fixed { separate },
+            _ => AudioSession::Live,
+        }
     }
 
     fn audio_toggle(&mut self, id: u32, on: bool, cx: &mut Context<Self>) {
@@ -797,7 +856,7 @@ impl ClipperWindow {
                 "Added turned off: at most {MAX_RECORDED_AUDIO_SOURCES} sources can be recorded at once."
             )
         });
-        let id = self.config.audio.next_source_id();
+        let id = self.config.audio.allocate_source_id();
         self.config.audio.sources.push(AudioSourceSettings {
             id,
             kind,
@@ -824,10 +883,12 @@ impl ClipperWindow {
                 return;
             }
         };
+        let separate = options.audio.separate_tracks;
         if self.send(RecorderCommand::StartAudioTest {
             options: options.audio,
             output_directory: options.output_directory,
         }) {
+            self.audio_fixed_separate = Some(separate);
             self.audio_testing = true;
             self.audio_test_path = None;
             cx.notify();
@@ -1462,7 +1523,13 @@ pub(super) fn content(window: &ClipperWindow, cx: &mut Context<ClipperWindow>) -
         })
         .collect();
     let enabled_ids: Vec<u32> = sources.iter().filter(|s| s.enabled).map(|s| s.id).collect();
-    let pending = topology_pending(&enabled_ids, &window.audio_sources);
+    let session = window.audio_session();
+    let pending = topology_pending(
+        &enabled_ids,
+        window.config.audio.separate_tracks,
+        &window.audio_sources,
+        session,
+    );
 
     let at_enabled_max = enabled_ids.len() >= MAX_RECORDED_AUDIO_SOURCES;
     let mut rows = div().flex().flex_col().gap_2();
@@ -1764,12 +1831,7 @@ pub(super) fn content(window: &ClipperWindow, cx: &mut Context<ClipperWindow>) -
             true,
             &tracks_focus.toggle,
             window.is_focused(TRACKS_KEY, 2),
-            move |on, _, app| {
-                e.update(app, |this, cx| {
-                    this.config.audio.separate_tracks = on;
-                    this.persist_config(cx);
-                })
-            },
+            move |on, _, app| e.update(app, |this, cx| this.set_separate_tracks(on, cx)),
         ))
         .child(div().text_sm().child("Separate tracks"))
         .child(
@@ -1786,12 +1848,7 @@ pub(super) fn content(window: &ClipperWindow, cx: &mut Context<ClipperWindow>) -
         "Manage and control your audio sources.",
         Some(add.into_any_element()),
     )
-        .children(pending.then(|| {
-            muted(
-                &t,
-                "Applies to the next recording or replay.",
-            )
-        }))
+        .children(pending.then(|| muted(&t, pending_hint(session))))
         .children((at_enabled_max && sources.len() > enabled_ids.len()).then(|| {
             muted(
                 &t,
@@ -1968,5 +2025,77 @@ mod tests {
         );
         assert_eq!(capturing_note(Some(&AudioSourceStatus::Starting)), None);
         assert_eq!(capturing_note(None), None);
+    }
+
+    fn running(ids: &[u32]) -> Vec<AudioSourceState> {
+        ids.iter()
+            .map(|id| AudioSourceState {
+                source: *id,
+                status: AudioSourceStatus::Starting,
+            })
+            .collect()
+    }
+
+    /// An instant replay applies source changes and the separate-tracks
+    /// toggle live, so nothing is ever pending for it. A manual recording or
+    /// the audio test keeps what it started with: a different set of sources
+    /// or another toggle waits for the next recording.
+    #[test]
+    fn pending_hint_depends_on_how_the_session_takes_changes() {
+        let states = running(&[1, 2]);
+        for separate in [true, false] {
+            assert!(!topology_pending(
+                &[1],
+                separate,
+                &states,
+                AudioSession::Live
+            ));
+            assert!(!topology_pending(
+                &[1, 2],
+                separate,
+                &states,
+                AudioSession::Live
+            ));
+        }
+        let fixed = AudioSession::Fixed { separate: true };
+        assert!(!topology_pending(&[2, 1], true, &states, fixed));
+        assert!(
+            topology_pending(&[1], true, &states, fixed),
+            "a source left"
+        );
+        assert!(
+            topology_pending(&[1, 2, 3], true, &states, fixed),
+            "a source joined"
+        );
+        assert!(
+            topology_pending(&[1, 2], false, &states, fixed),
+            "the toggle alone applies to the next recording"
+        );
+        // Nothing reported by the session yet: nothing to compare with.
+        assert!(!topology_pending(&[1], false, &[], fixed));
+    }
+
+    #[test]
+    fn the_hint_names_what_applies_next() {
+        assert_eq!(
+            pending_hint(AudioSession::Fixed { separate: true }),
+            "Applies to the next recording."
+        );
+        assert!(!pending_hint(AudioSession::Live).is_empty());
+    }
+
+    /// Both separate-tracks toggles (mixer card and settings) send the sources
+    /// command with the new value, so a running replay applies it live.
+    #[test]
+    fn the_toggle_command_carries_the_new_separate_tracks_value() {
+        let mut audio = clipper_storage::AudioSettings::default();
+        for on in [false, true, false] {
+            audio.separate_tracks = on;
+            let RecorderCommand::SetAudioSources(options) = sources_command(&audio) else {
+                panic!("not a sources command");
+            };
+            assert_eq!(options.separate_tracks, on);
+            assert_eq!(options, audio.recording_options());
+        }
     }
 }

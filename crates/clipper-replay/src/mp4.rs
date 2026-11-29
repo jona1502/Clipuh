@@ -12,8 +12,15 @@
 //! straddling the start) and an optional empty edit delays a late-starting
 //! audio track. Composition offsets are never negative (`ctts` version 0).
 //!
-//! All audio tracks share `alternate_group` 1; only the first has the
-//! in-movie flag set so players default to the primary mix.
+//! All audio tracks share `alternate_group` 1; only the first one that is
+//! written has the in-movie flag set so players default to it (the primary
+//! mix, unless the plan left it out).
+//!
+//! Only the tracks of the plan are written. A track the plan dropped (an
+//! unused audio slot) leaves no trace: `track_ID`s are 1..=n over the written
+//! tracks in order, `next_track_ID` is n + 1, and the chunk tables, offsets,
+//! `mdat` and the movie duration cover the written tracks only. The track
+//! name is the plan's resolved name when it has one, else the layout label.
 
 use std::io::Write;
 use std::path::Path;
@@ -184,7 +191,8 @@ struct Chunk {
 struct Built<'a> {
     plan: &'a TrackPlan,
     codec: &'a CodecConfig,
-    /// Source label from the layout ("Mix", "Discord.exe", "Microphone"…).
+    /// The plan's resolved name, else the source label from the layout
+    /// ("Mix", "Discord.exe", "Microphone"…).
     label: &'a str,
     timescale: u32,
     timing: Timing,
@@ -401,7 +409,10 @@ fn trak(track_id: u32, index: usize, built: &Built<'_>) -> Result<Vec<u8>, Repla
     let movie_duration = convert(built.plan.edit_duration, MOVIE_TIMESCALE);
     let video = built.plan.is_video();
 
-    let flags = if video || index == 1 { 0x7 } else { 0x1 };
+    // Index 0 is always the video track, so index 1 is the first audio track
+    // that is written, whichever layout slot it came from.
+    let first_audio = index == 1;
+    let flags = if video || first_audio { 0x7 } else { 0x1 };
     let mut tkhd = W::default();
     tkhd.u32(0).u32(0).u32(track_id).u32(0);
     tkhd.u32(u32_of(movie_duration, "track duration")?);
@@ -559,7 +570,7 @@ pub fn write_mp4<W2: Write>(
         tracks.push(Built {
             plan: track,
             codec,
-            label: &info.label,
+            label: track.label.as_deref().unwrap_or(&info.label),
             timescale,
             timing: timing(track, timescale)?,
             chunks: Vec::new(),
@@ -630,7 +641,8 @@ pub fn write_mp4<W2: Write>(
 mod tests {
     use super::*;
     use crate::plan::test_support::*;
-    use crate::plan::{plan_clip, test_support};
+    use crate::plan::{plan_clip, plan_clip_with_timeline, test_support};
+    use crate::timeline::{TrackOwner, TrackTimeline};
 
     struct Bx<'a> {
         kind: String,
@@ -905,6 +917,148 @@ mod tests {
         assert_eq!(be32(elst.body, 4), 2);
         assert_eq!(be32(elst.body, 12) as i32, -1);
         assert!(be32(elst.body, 8) > 0 && be32(elst.body, 8) <= 520);
+    }
+
+    fn owned(key: &str, label: &str) -> Option<TrackOwner> {
+        Some(TrackOwner::new(key, label))
+    }
+
+    /// `(track_ID, tkhd flags, hdlr name, udta/name)` per trak, in file order.
+    fn track_heads(file: &[u8], moov: &Bx<'_>) -> Vec<(u32, u32, String, String)> {
+        children(file, moov, "trak")
+            .iter()
+            .map(|trak| {
+                let tkhd = child(file, trak, "tkhd");
+                let hdlr = child(file, &child(file, trak, "mdia"), "hdlr");
+                let name = |bytes: &[u8]| {
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    String::from_utf8(bytes[..end].to_vec()).unwrap()
+                };
+                let udta = child(file, trak, "udta");
+                (
+                    be32(tkhd.body, 12),
+                    be32(tkhd.body, 0) & 0xFF_FFFF,
+                    name(&hdlr.body[24..]),
+                    name(child(file, &udta, "name").body),
+                )
+            })
+            .collect()
+    }
+
+    /// Every sample of every trak sits where its tables say, with the bytes
+    /// of the plan, and the chunks stay inside `mdat`.
+    fn assert_payloads(file: &[u8], plan: &ClipPlan) {
+        let top = walk(file, 0, file.len());
+        let mdat = &top[1];
+        let traks = children(file, &top[2], "trak");
+        assert_eq!(traks.len(), 1 + plan.audio.len());
+        let mut covered = 0usize;
+        for (trak, track_plan) in traks.iter().zip(plan.tracks()) {
+            let t = tables(file, trak);
+            let offsets = sample_offsets(&t);
+            assert_eq!(offsets.len(), track_plan.samples.len());
+            for ((offset, size), sample) in offsets.iter().zip(&track_plan.samples) {
+                let at = *offset as usize;
+                assert!(at >= mdat.start && at + *size as usize <= mdat.start + mdat.body.len());
+                assert_eq!(&file[at..at + *size as usize], &sample.data[..]);
+                covered += *size as usize;
+            }
+        }
+        // mdat holds the kept samples and nothing else.
+        assert_eq!(covered, mdat.body.len());
+        assert_eq!(covered as u64, plan.payload_bytes());
+    }
+
+    #[test]
+    fn dropped_middle_track_leaves_consistent_ids_tables_and_names() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("mix", "Mix"));
+        timeline.set(2, 0, None);
+        timeline.set(3, 0, owned("s", "Discord / Spotify"));
+        let plan =
+            plan_clip_with_timeline(&layout(3), &simple_gops(3), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        let file = mux(&plan, 3);
+        let top = walk(&file, 0, file.len());
+        let moov = &top[2];
+        assert_eq!(
+            track_heads(&file, moov),
+            [
+                (1, 7, "Video".into(), "Video".into()),
+                (2, 7, "Mix".into(), "Mix".into()),
+                (3, 1, "Discord / Spotify".into(), "Discord / Spotify".into()),
+            ]
+        );
+        // next_track_ID follows the written tracks, not the layout.
+        let mvhd = child(&file, moov, "mvhd");
+        assert_eq!(be32(mvhd.body, 96), 4);
+        assert_eq!(be32(mvhd.body, 16), 2000);
+        assert_payloads(&file, &plan);
+        for trak in children(&file, moov, "trak") {
+            let elst = child(&file, &child(&file, &trak, "edts"), "elst");
+            assert_eq!(be32(elst.body, 4), 1);
+        }
+    }
+
+    #[test]
+    fn dropping_the_mix_makes_the_first_remaining_audio_track_the_default() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, None);
+        timeline.set(2, 0, owned("a", "Game"));
+        timeline.set(3, 0, owned("b", "Voice"));
+        let plan =
+            plan_clip_with_timeline(&layout(3), &simple_gops(3), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        let file = mux(&plan, 3);
+        let top = walk(&file, 0, file.len());
+        assert_eq!(
+            track_heads(&file, &top[2]),
+            [
+                (1, 7, "Video".into(), "Video".into()),
+                (2, 7, "Game".into(), "Game".into()),
+                (3, 1, "Voice".into(), "Voice".into()),
+            ]
+        );
+        assert_payloads(&file, &plan);
+    }
+
+    #[test]
+    fn nothing_used_writes_a_valid_video_only_file() {
+        let mut timeline = TrackTimeline::new();
+        for track in 1..=3 {
+            timeline.set(track, 0, None);
+        }
+        let plan =
+            plan_clip_with_timeline(&layout(3), &simple_gops(3), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        let file = mux(&plan, 3);
+        let top = walk(&file, 0, file.len());
+        assert_eq!(
+            top.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(),
+            ["ftyp", "mdat", "moov"]
+        );
+        assert_eq!(
+            track_heads(&file, &top[2]),
+            [(1, 7, "Video".into(), "Video".into())]
+        );
+        assert_eq!(be32(child(&file, &top[2], "mvhd").body, 96), 2);
+        assert_payloads(&file, &plan);
+    }
+
+    #[test]
+    fn unnamed_tracks_keep_their_layout_labels() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(2, 0, owned("a", "Renamed"));
+        let plan =
+            plan_clip_with_timeline(&layout(2), &simple_gops(2), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        let file = mux(&plan, 2);
+        let top = walk(&file, 0, file.len());
+        let names: Vec<String> = track_heads(&file, &top[2])
+            .into_iter()
+            .map(|head| head.3)
+            .collect();
+        assert_eq!(names, ["Video", "Audio 0", "Renamed"]);
     }
 
     #[test]

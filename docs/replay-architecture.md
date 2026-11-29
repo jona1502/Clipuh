@@ -26,7 +26,17 @@ renders events.
 * Time base: 100 ns ticks, one monotonic session timeline for all tracks
   (QPC; zero = audio mixer origin, same as manual recordings).
 * Track 0 = H.264 video (AVCC payload, SPS/PPS in `CodecConfig`), tracks 1..
-  = AAC-LC raw access units. Track 1 is the primary mix.
+  = AAC-LC raw access units. Track 1 is the primary mix, tracks 2..5 are four
+  reserve slots. A replay always encodes all five audio tracks (silence
+  included), whatever the sources are, so a source can be added, removed or
+  retargeted and separate tracks switched on or off while it runs. The layout
+  is fixed for the session, but which source feeds an audio track changes
+  while it runs: the session records this in a `TrackTimeline` (same ticks),
+  carried by every `ReplaySnapshot`. The exporter resolves each audio track against the
+  exact video interval of the clip (after keyframe alignment): unused tracks
+  (the mix included) are not written, so a clip may have no audio; the others
+  are numbered 1.. in layout order and named after their owners (several
+  owners of one slot joined with " / ").
 * `dts <= pts`, `dts` strictly increasing per track. Audio: `pts == dts`.
 * Packets are encoded data only: no raw frames are ever buffered beyond the
   4-texture encoder input pool.
@@ -76,7 +86,43 @@ recordings) -> constant frame rate grid -> `PacketEncoder::submit`; then, when
 WGC was silent (static scene), the last frame is re-submitted up to real time
 minus one frame interval; then `RecordingAudio::pump` through the `AudioSink`
 trait (shared with manual recording); then `poll` -> `ReplayBuffer::push`.
-Track labels: `Mix`, then `Desktop`/`Microphone` with separate tracks.
+The encoder's audio layout is always `Mix` plus four reserve tracks
+(`track_log::REPLAY_AUDIO_LABELS`; the labels are never written to a clip, the
+timeline names or drops every track). `RecordingAudio` exists in every replay
+session, also without any capturable source (`AudioCapture::start_empty`, no
+thread): it takes the session origin, renders silence into the five tracks and
+gains its first source live. Manual recordings and the audio test keep their
+fixed layout (the mix plus one track per planned source, `NothingToCapture`
+without a source).
+
+Audio track timeline (`track_log.rs`): the session starts by setting every one
+of the five tracks at session time 0 (the mix to "Mix" while a source is
+planned, the slots to nobody), so no track is ever `Static` and a track nobody
+fed is never written. Afterwards `LiveRouting` reports every change of who
+owns a slot (`SlotChange`) at the mixer's output position
+(`TimelineMixer::position_ticks`: session time, unchanged by a skipped stall,
+jumping with the start of the video timeline), and the mix follows the planned
+sources (unused again once the last removed source's tail was rendered). A
+source's key is its id plus what it captures (`PlannedTrack::owner_key`); all
+desktop shapes of one source share it. The timeline is pruned against the
+buffer's start about every 10 s and a clone goes into every snapshot, also the
+automatic save of a failing session.
+
+Slots and tails (`clipper_audio::live`): with separate tracks on every running
+source owns one slot. A source takes the slot it owned last if that is free,
+else a slot never used, else the one released longest ago. A kept track never
+moves and a failed start claims no slot. A removed source stops capturing at
+once, but the samples it already delivered are still rendered (about 80 ms,
+the mixer's jitter headroom): a slot counts as free only when the mixer renders
+nothing into it any more, and the timeline releases it at that moment, so a
+clip neither loses nor mislabels the tail. A source that has to take a slot
+that still carries a tail (all other slots are taken, or the same source is
+restarted for another application) owns it right away but is attached only
+after the tail, so the tail never leaks into the new owner's isolated track;
+until then it is in the mix only. Switching separate tracks off or on moves
+the isolated send of every running source with a one-block cross-fade; no
+capture is restarted and gain, gate and mix are untouched, and a source gets
+its former slot back.
 
 Constant frame rate: the video timeline is a grid of slots of one frame
 interval (`SlotTimeline`). A real frame goes to slot `round(sample_time / I)`
@@ -92,6 +138,11 @@ First frame: until the first video frame exists, audio is read and discarded
 frame", the audio/video clock drift check is off, and after 30 s without a
 frame the session stops with `ReplayStopped{"the capture source delivered no
 frames"}`. The audio timeline then starts at the first video sample.
+
+Without any source a replay encodes silence into all five audio tracks until the
+first source is added; the A/V start, the clock-stall skip, the encoder
+watchdog (video packets only) and saves behave as with sources, and a clip
+without sources contains no audio track.
 
 Audio resilience (replay only; manual recording stays strict): dropped capture
 frames and frames that miss the mixing window are counted, the mixer renders

@@ -13,6 +13,8 @@ mod av_sync_tests;
 mod logic;
 #[cfg(windows)]
 mod recording_audio;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod track_log;
 #[cfg(windows)]
 pub use recording_audio::planned_audio_tracks;
 #[cfg(windows)]

@@ -30,18 +30,27 @@ use crate::logic::{
     Counters, Failure, FailureKind, OutputWatchdog, SlotTimeline, clock_shift, fit_output_size,
     repeat_lag_ticks, replay_status, replay_warning, valid_replay_duration,
 };
-use crate::recording_audio::{AudioPlan, AudioReporter, RecordingAudio, session_window};
+use crate::recording_audio::{
+    AudioPlan, AudioReporter, RecordingAudio, replay_labels, watch_default_devices,
+};
+use crate::track_log::prune_before;
 use crate::windows_worker::{encoder_message, round_up_even, signal_handler};
 
 /// Longest wait for a capture/audio wake. Short on purpose: on a static scene
 /// WGC is silent and the pump itself must keep the 60 fps timeline moving.
 pub const WAKE_WAIT: Duration = Duration::from_millis(30);
+// A change of the default audio devices wakes the session through its wake
+// channel, and is picked up by the next step in any case: this wait is what
+// bounds the delay if that wake is lost.
+const _: () = assert!(WAKE_WAIT.as_millis() <= 50);
 /// Real frames moved per service iteration (keeps audio and commands live).
 const MAX_FRAMES_PER_PUMP: usize = 4;
 /// Repeated frames submitted per service iteration.
 const MAX_REPEATS_PER_PUMP: usize = 16;
 /// Longest wait for the first captured frame before the session gives up.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the audio track timeline drops what the buffer no longer holds.
+const TIMELINE_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A real frame waiting for the repeats that fill the slots before it.
 struct PendingFrame {
@@ -109,10 +118,10 @@ pub struct ReplaySession {
     pending: Option<PendingFrame>,
     capture: CaptureSession,
     encoder: PacketEncoder,
-    audio: Option<RecordingAudio>,
+    /// Always present: a replay without sources encodes silence and gains
+    /// its first source live, so every step may feed the audio.
+    audio: RecordingAudio,
     audio_reporter: AudioReporter,
-    /// Captured window that `Game` audio follows, for live source changes.
-    audio_window: Option<u64>,
     buffer: Option<ReplayBuffer>,
     /// Keeps the device alive until everything above is released.
     _d3d: D3DContext,
@@ -122,6 +131,7 @@ pub struct ReplaySession {
     meter: RateMeter,
     counters: Counters,
     started: Instant,
+    last_prune: Instant,
     /// Constant frame rate grid of the video.
     timeline: SlotTimeline,
     /// Session time of the first submitted frame.
@@ -173,22 +183,25 @@ impl ReplaySession {
             bitrate_mbps: recording.bitrate_mbps,
             profile: recording.profile,
         };
-        // The plan fixes the packet topology (mix + isolated tracks) for the
-        // whole session: sources that start late or vanish render silence in
-        // their track instead of changing the layout of buffered footage.
+        // The packet topology is the same for every session: the mix plus the
+        // reserve tracks, whatever the sources are. Sources that start late,
+        // vanish or are added while the replay runs own a reserve track or
+        // render silence in it; the track timeline tells an exported clip
+        // which of them to write and how to name them.
         let plan = AudioPlan::for_session(&recording.audio, Some(source));
         let audio_reporter = AudioReporter::new(plan.idle_states());
-        let encoder = PacketEncoder::create_with_labels(mf, &d3d, &config, &plan.labels())
+        let encoder = PacketEncoder::create_with_labels(mf, &d3d, &config, &replay_labels())
             .map_err(|error| encoder_failure(&error))?;
         let encoder_name = encoder.name().to_owned();
 
         // Initialize expensive GPU/codec resources before audio starts,
         // otherwise hardware encoder discovery can overflow the audio rings.
-        let audio = RecordingAudio::start(plan, wake_tx, true).map_err(other_failure)?;
-        let origin = audio.as_ref().map_or_else(
-            clipper_audio::windows::qpc_now_ticks,
-            RecordingAudio::origin,
-        );
+        // The watcher belongs to the audio session from here on (it is stopped
+        // and joined with it, whichever way the session ends). Without one the
+        // session keeps the defaults of the query the plan was made with.
+        let defaults = watch_default_devices(wake_tx.clone());
+        let audio = RecordingAudio::start_replay(plan, wake_tx, defaults).map_err(other_failure)?;
+        let origin = audio.origin();
 
         let interval = clipper_core::pipeline::FramePacer::new(recording.fps).interval();
         Ok(Self {
@@ -197,7 +210,6 @@ impl ReplaySession {
             encoder,
             audio,
             audio_reporter,
-            audio_window: session_window(Some(source)),
             buffer: None,
             _d3d: d3d,
             config: ReplayConfig {
@@ -214,6 +226,7 @@ impl ReplaySession {
             meter: RateMeter::new(),
             counters: Counters::default(),
             started: Instant::now(),
+            last_prune: Instant::now(),
             timeline: SlotTimeline::new(interval),
             video_start: None,
             diagnostics: ReplayDiagnostics::default(),
@@ -243,9 +256,7 @@ impl ReplaySession {
 
     /// Live gain of one source; ignored when the session does not capture it.
     pub fn set_audio_gain(&mut self, source: u32, gain_percent: u16) {
-        if let Some(audio) = &mut self.audio {
-            audio.set_gain(source, gain_percent);
-        }
+        self.audio.set_gain(source, gain_percent);
     }
 
     pub fn set_audio_noise_gate(
@@ -253,30 +264,19 @@ impl ReplaySession {
         source: u32,
         settings: clipper_core::recording::NoiseGateSettings,
     ) {
-        if let Some(audio) = &mut self.audio {
-            audio.set_noise_gate(source, settings);
-        }
+        self.audio.set_noise_gate(source, settings);
+    }
+
+    /// Applies changed audio sources and the separate-tracks setting live (no
+    /// capture, encoder or buffer restart), also to a session that started
+    /// without any source. The new states reach the UI with the next report.
+    pub fn reconfigure_audio(&mut self, options: &clipper_core::recording::RecordingAudioOptions) {
+        self.audio.reconfigure(options);
     }
 
     /// Source statuses and levels for the UI.
-    /// Applies changed audio sources live (no capture, encoder or buffer
-    /// restart). A session that started without audio has no audio tracks
-    /// to feed; then the returned statuses say a restart is needed.
-    pub fn reconfigure_audio(
-        &mut self,
-        options: &clipper_core::recording::RecordingAudioOptions,
-    ) -> Option<Vec<clipper_core::recording::AudioSourceState>> {
-        match &mut self.audio {
-            Some(audio) => {
-                audio.reconfigure(options);
-                None
-            }
-            None => Some(AudioPlan::for_window(options, self.audio_window).restart_states()),
-        }
-    }
-
     pub fn report_audio(&mut self, endpoint: &RecorderEndpoint) {
-        self.audio_reporter.report(endpoint, self.audio.as_mut());
+        self.audio_reporter.report(endpoint, Some(&mut self.audio));
     }
 
     /// Clears the UI's audio meters and statuses once the session is over.
@@ -315,16 +315,9 @@ impl ReplaySession {
     }
 
     pub fn diagnostics(&self) -> ReplayDiagnostics {
-        let resync = self
-            .audio
-            .as_ref()
-            .map(RecordingAudio::resync_stats)
-            .unwrap_or_default();
+        let resync = self.audio.resync_stats();
         ReplayDiagnostics {
-            audio_glitch_frames: self
-                .audio
-                .as_ref()
-                .map_or(0, RecordingAudio::glitched_frames),
+            audio_glitch_frames: self.audio.glitched_frames(),
             audio_resyncs: resync.count,
             audio_max_resync_frames: resync.max_frames,
             ..self.diagnostics
@@ -337,13 +330,33 @@ impl ReplaySession {
         self.capture.frames_delivered()
     }
 
-    /// Cheap Arc-clone snapshot of the configured duration; no file I/O.
+    /// Cheap Arc-clone snapshot of the configured duration; no file I/O. It
+    /// carries the audio track timeline, so the clip writes only the tracks
+    /// that were used in it, under their owners' names (also for the
+    /// automatic save of a failing session).
     pub fn snapshot(&mut self) -> Result<ReplaySnapshot, ReplayError> {
         let duration = self.config.duration;
+        let timeline = self.audio.timeline().unwrap_or_default();
         match &mut self.buffer {
-            Some(buffer) => buffer.snapshot(duration),
+            Some(buffer) => buffer
+                .snapshot(duration)
+                .map(|snapshot| snapshot.with_timeline(timeline)),
             None => Err(ReplayError::NotReady),
         }
+    }
+
+    /// Drops audio track timeline entries older than the buffered footage
+    /// (the buffer's start, session time), now and then.
+    fn prune_timeline(&mut self) {
+        if self.last_prune.elapsed() < TIMELINE_PRUNE_INTERVAL {
+            return;
+        }
+        self.last_prune = Instant::now();
+        let Some(buffer) = &self.buffer else {
+            return;
+        };
+        let before = prune_before(self.timeline.end_ticks(), buffer.stats().buffered);
+        self.audio.prune(before);
     }
 
     /// Skips a stall of the whole process instead of ending the session: the
@@ -355,7 +368,9 @@ impl ReplaySession {
     ///
     /// Must run before new frames are taken: otherwise the first frame after
     /// the stall would open a huge gap. Only once the video has started (it
-    /// defines the end the clock is compared with), with or without audio.
+    /// defines the end the clock is compared with). The audio session always
+    /// exists (a replay without sources renders silence), so it is rebased
+    /// by the very same shift in every case.
     fn skip_stall(&mut self) -> Result<(), Failure> {
         if self.video_start.is_none() {
             return Ok(());
@@ -370,10 +385,7 @@ impl ReplaySession {
             self.counters.dropped += 1;
         }
         // Audio first, up to the old video end, with the very same shift.
-        let audio = match &mut self.audio {
-            Some(audio) => audio.rebase(&mut self.encoder, end, shift),
-            None => Ok(()),
-        };
+        let audio = self.audio.rebase(&mut self.encoder, end, shift);
         self.origin += shift;
         self.pacer.rebase(shift);
         self.diagnostics.clock_shifts += 1;
@@ -388,6 +400,9 @@ impl ReplaySession {
     /// One bounded service step: frames, repeated frames, audio, packets.
     pub fn pump(&mut self) -> Result<(), Failure> {
         self.skip_stall()?;
+        // Cheap while nothing changed; a changed default device replans the
+        // sources here, never in a callback and never on a query.
+        self.audio.follow_default_devices();
         let interval = self.pacer.interval();
         if self.video_start.is_none()
             && !self.encoder.has_frame()
@@ -439,16 +454,15 @@ impl ReplaySession {
 
         self.fill_static_scene(interval, &mut repeats_left)?;
 
-        if let Some(audio) = &mut self.audio {
-            let result = if self.video_start.is_none() {
-                // No video to align with yet: keep the capture rings empty.
-                audio.discard()
-            } else {
-                audio.pump(&mut self.encoder, false, self.timeline.end_ticks())
-            };
-            if let Err(message) = result {
-                return Err(other_failure(message));
-            }
+        let result = if self.video_start.is_none() {
+            // No video to align with yet: keep the capture rings empty.
+            self.audio.discard()
+        } else {
+            self.audio
+                .pump(&mut self.encoder, false, self.timeline.end_ticks())
+        };
+        if let Err(message) = result {
+            return Err(other_failure(message));
         }
         if self.video_start.is_some() {
             // Video is due from now on: real frames or static-scene repeats
@@ -456,6 +470,7 @@ impl ReplaySession {
             self.watchdog.expect_output(Instant::now());
         }
         self.drain_packets()?;
+        self.prune_timeline();
         if self.watchdog.stalled(Instant::now()) {
             return Err(Failure::new(
                 FailureKind::EncoderFailure,
@@ -473,9 +488,7 @@ impl ReplaySession {
         self.timeline.begin(slot);
         let start = self.timeline.time_of(slot);
         self.video_start = Some(start);
-        if let Some(audio) = &mut self.audio {
-            audio.start_at(self.origin + start);
-        }
+        self.audio.start_at(self.origin + start);
     }
 
     /// Submits the held real frame once the slots before it are filled with

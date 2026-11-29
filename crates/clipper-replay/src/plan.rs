@@ -27,12 +27,21 @@
 //!   before the video (`media_time` skips into it) or after it (`lead` is an
 //!   empty edit placing it). Audio tracks without any sample in range are
 //!   omitted from the plan.
+//! - Audio track ownership: a [`TrackTimeline`] decides per audio track, for
+//!   the exact video interval `[start_pts, start_pts + duration)` of the clip
+//!   (after keyframe alignment, not the requested length), whether the track
+//!   is written and under which name. Unused tracks (the mix included) are
+//!   left out, so a clip may have no audio at all; their packets are not
+//!   copied, sorted or validated. The audio packets straddling either edge
+//!   do not influence the owners: only the video interval does. Track numbers
+//!   keep pointing into the layout; the muxer numbers the remaining tracks.
 
 use std::sync::Arc;
 
 use crate::error::ReplayError;
 use crate::gop::Gop;
 use crate::packet::{CodecConfig, EncodedPacket, StreamLayout, Ticks};
+use crate::timeline::{TrackTimeline, TrackUse};
 
 /// Largest gap between consecutive video decode times inside one clip. The
 /// recorder's constant frame rate grid never leaves gaps (empty slots are
@@ -53,6 +62,9 @@ pub struct TrackPlan {
     pub lead: Ticks,
     /// Presentation span of the track in the clip, `lead` included.
     pub edit_duration: Ticks,
+    /// Name resolved from the snapshot's [`TrackTimeline`] for this clip.
+    /// `None` keeps the label of the stream layout.
+    pub label: Option<String>,
 }
 
 impl TrackPlan {
@@ -114,12 +126,24 @@ fn invalid(detail: impl Into<String>) -> ReplayError {
     ReplayError::Invalid(detail.into())
 }
 
-/// Builds a clip plan, see the module documentation.
+/// Builds a clip plan, see the module documentation. Every audio track keeps
+/// the label of the layout.
 pub fn plan_clip(
     layout: &StreamLayout,
     gops: &[Arc<Gop>],
     requested: Ticks,
     end_pts: Ticks,
+) -> Result<ClipPlan, ReplayError> {
+    plan_clip_with_timeline(layout, gops, requested, end_pts, &TrackTimeline::new())
+}
+
+/// Like [`plan_clip`], with audio track ownership from `timeline`.
+pub fn plan_clip_with_timeline(
+    layout: &StreamLayout,
+    gops: &[Arc<Gop>],
+    requested: Ticks,
+    end_pts: Ticks,
+    timeline: &TrackTimeline,
 ) -> Result<ClipPlan, ReplayError> {
     validate_layout(layout)?;
     if requested < 0 {
@@ -127,23 +151,17 @@ pub fn plan_clip(
     }
     let audio_count = layout.audio_tracks();
     let mut video: Vec<EncodedPacket> = Vec::new();
-    let mut audio: Vec<Vec<EncodedPacket>> = vec![Vec::new(); audio_count];
+    // Audio is only referenced until the clip interval is known: tracks the
+    // timeline leaves out are never copied, sorted or validated.
+    let mut audio: Vec<Vec<&EncodedPacket>> = vec![Vec::new(); audio_count];
     for gop in gops {
         for packet in &gop.packets {
-            if packet.duration <= 0 {
-                return Err(invalid("packet with non-positive duration"));
-            }
-            // A B-frame encoder's derived dts lead-in may be slightly negative
-            // at the session start; the muxer rebases each track to its first
-            // sample, so only negative presentation times are invalid.
-            if packet.pts < 0 {
-                return Err(invalid("packet with negative timestamp"));
-            }
             let track = usize::from(packet.track);
             if track == 0 {
+                check_packet(packet)?;
                 video.push(packet.clone());
             } else if let Some(list) = audio.get_mut(track - 1) {
-                list.push(packet.clone());
+                list.push(packet);
             } else {
                 return Err(invalid(format!("packet for unknown track {track}")));
             }
@@ -205,10 +223,24 @@ pub fn plan_clip(
         media_time: start_pts - first_dts,
         lead: 0,
         edit_duration: duration,
+        label: None,
     };
 
     let mut audio_plans = Vec::new();
     for (index, mut list) in audio.into_iter().enumerate() {
+        let track = u8::try_from(index + 1).map_err(|_| invalid("too many tracks"))?;
+        // Owners are resolved against the video interval of the clip, after
+        // keyframe alignment. The audio packets that straddle either edge are
+        // kept for their audible part, but never decide the name: a track
+        // whose owner left before `start_pts` is not in the clip.
+        let label = match timeline.resolve(track, start_pts, video_end) {
+            TrackUse::Static => None,
+            TrackUse::Unused => continue,
+            TrackUse::Named(name) => Some(name),
+        };
+        for packet in &list {
+            check_packet(packet)?;
+        }
         list.sort_by_key(|packet| packet.pts);
         list.dedup_by_key(|packet| packet.pts);
         list.retain(|packet| packet.end() > start_pts && packet.pts < video_end);
@@ -222,13 +254,13 @@ pub fn plan_clip(
         if span <= 0 {
             continue;
         }
-        let track = u8::try_from(index + 1).map_err(|_| invalid("too many tracks"))?;
         audio_plans.push(TrackPlan {
             track,
-            samples: list,
+            samples: list.into_iter().cloned().collect(),
             media_time,
             lead,
             edit_duration: lead + span,
+            label,
         });
     }
 
@@ -238,6 +270,19 @@ pub fn plan_clip(
         video: video_plan,
         audio: audio_plans,
     })
+}
+
+fn check_packet(packet: &EncodedPacket) -> Result<(), ReplayError> {
+    if packet.duration <= 0 {
+        return Err(invalid("packet with non-positive duration"));
+    }
+    // A B-frame encoder's derived dts lead-in may be slightly negative at the
+    // session start; the muxer rebases each track to its first sample, so
+    // only negative presentation times are invalid.
+    if packet.pts < 0 {
+        return Err(invalid("packet with negative timestamp"));
+    }
+    Ok(())
 }
 
 fn validate_layout(layout: &StreamLayout) -> Result<(), ReplayError> {
@@ -355,6 +400,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+    use crate::timeline::TrackOwner;
 
     #[test]
     fn exact_request_picks_keyframe_at_target() {
@@ -449,6 +495,203 @@ mod tests {
         assert!(dts.windows(2).all(|w| w[0] < w[1]));
         let pts: Vec<_> = plan.audio[0].samples.iter().map(|p| p.pts).collect();
         assert!(pts.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    fn owned(key: &str, label: &str) -> Option<TrackOwner> {
+        Some(TrackOwner::new(key, label))
+    }
+
+    fn audio_ids(plan: &ClipPlan) -> Vec<u8> {
+        plan.audio.iter().map(|track| track.track).collect()
+    }
+
+    fn audio_labels(plan: &ClipPlan) -> Vec<Option<&str>> {
+        plan.audio
+            .iter()
+            .map(|track| track.label.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn empty_timeline_plans_exactly_like_plan_clip() {
+        let gops = simple_gops(3);
+        let plain = plan_clip(&layout(3), &gops, ms(2000), ms(6000)).unwrap();
+        let timed =
+            plan_clip_with_timeline(&layout(3), &gops, ms(2000), ms(6000), &TrackTimeline::new())
+                .unwrap();
+        assert_eq!(audio_ids(&timed), [1, 2, 3]);
+        assert_eq!(audio_labels(&timed), [None, None, None]);
+        assert_eq!(timed.start_pts, plain.start_pts);
+        assert_eq!(timed.duration, plain.duration);
+        for (a, b) in timed.audio.iter().zip(&plain.audio) {
+            assert_eq!(a.samples, b.samples);
+            assert_eq!(
+                (a.media_time, a.lead, a.edit_duration),
+                (b.media_time, b.lead, b.edit_duration)
+            );
+        }
+    }
+
+    #[test]
+    fn unused_tracks_are_left_out_and_owned_ones_are_named() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("mix", "Mix"));
+        timeline.set(2, 0, None);
+        timeline.set(3, 0, owned("src:7", "Discord"));
+        let plan =
+            plan_clip_with_timeline(&layout(3), &simple_gops(3), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        // Track numbers keep pointing into the layout, the gap is just gone.
+        assert_eq!(audio_ids(&plan), [1, 3]);
+        assert_eq!(audio_labels(&plan), [Some("Mix"), Some("Discord")]);
+    }
+
+    #[test]
+    fn nothing_used_leaves_a_video_only_plan() {
+        let mut timeline = TrackTimeline::new();
+        for track in 1..=3 {
+            timeline.set(track, 0, None);
+        }
+        let plan =
+            plan_clip_with_timeline(&layout(3), &simple_gops(3), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        assert!(plan.audio.is_empty());
+        assert_eq!(plan.video.samples.len(), 20);
+    }
+
+    #[test]
+    fn owners_are_resolved_against_the_aligned_interval() {
+        // Track 2 belonged to A until 3 s, then nobody.
+        let mut timeline = TrackTimeline::new();
+        timeline.set(2, 0, owned("a", "A"));
+        timeline.set(2, ms(3000), None);
+        let gops = simple_gops(2);
+        // Requested 2 s: the clip is [4 s, 6 s), A is long gone.
+        let late =
+            plan_clip_with_timeline(&layout(2), &gops, ms(2000), ms(6000), &timeline).unwrap();
+        assert_eq!(late.start_pts, ms(4000));
+        assert_eq!(audio_ids(&late), [1]);
+        // Requested 3 s: the keyframe alignment moves the start back to 2 s,
+        // which brings A into the clip, although 3 s before the end would not.
+        let aligned =
+            plan_clip_with_timeline(&layout(2), &gops, ms(3000), ms(6000), &timeline).unwrap();
+        assert_eq!(aligned.start_pts, ms(2000));
+        assert_eq!(audio_ids(&aligned), [1, 2]);
+        assert_eq!(audio_labels(&aligned)[1], Some("A"));
+    }
+
+    #[test]
+    fn video_range_edges_decide_not_the_overlapping_audio_packets() {
+        // The first audio packet of the clip starts before the keyframe and
+        // the last one ends after the video: both are still kept, but only
+        // the video interval [start, end) picks the owners.
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("a", "A"));
+        // Takes over 1 tick before the keyframe: it is the owner at the start.
+        timeline.set(1, ms(4000) - 1, owned("b", "B"));
+        // Takes over exactly at the end of the video: not part of the clip.
+        timeline.set(1, ms(6000), owned("c", "C"));
+        let plan =
+            plan_clip_with_timeline(&layout(1), &simple_gops(1), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        assert_eq!(plan.start_pts, ms(4000));
+        assert_eq!(audio_labels(&plan), [Some("B")]);
+        let first = plan.audio[0].samples.first().unwrap();
+        assert!(first.pts < plan.start_pts, "packet straddles the start");
+    }
+
+    #[test]
+    fn owner_set_exactly_at_the_start_belongs_to_the_clip() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("a", "A"));
+        timeline.set(1, ms(4000), owned("b", "B"));
+        let plan =
+            plan_clip_with_timeline(&layout(1), &simple_gops(1), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        assert_eq!(audio_labels(&plan), [Some("B")]);
+    }
+
+    #[test]
+    fn several_owners_in_the_clip_share_the_name() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("a", "Spotify"));
+        timeline.set(1, ms(5000), owned("b", "Discord"));
+        let plan =
+            plan_clip_with_timeline(&layout(1), &simple_gops(1), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        assert_eq!(audio_labels(&plan), [Some("Spotify / Discord")]);
+    }
+
+    #[test]
+    fn owned_track_without_samples_in_range_is_still_omitted() {
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("a", "A"));
+        // Layout has two audio tracks but only track 1 has packets.
+        let plan =
+            plan_clip_with_timeline(&layout(2), &simple_gops(1), ms(2000), ms(6000), &timeline)
+                .unwrap();
+        assert_eq!(audio_ids(&plan), [1]);
+        let mut only_second = TrackTimeline::new();
+        only_second.set(2, 0, owned("b", "B"));
+        let none = plan_clip_with_timeline(
+            &layout(2),
+            &simple_gops(1),
+            ms(2000),
+            ms(6000),
+            &only_second,
+        )
+        .unwrap();
+        // Track 1 has no entry (layout label), track 2 has no packets.
+        assert_eq!(audio_ids(&none), [1]);
+        assert_eq!(audio_labels(&none), [None]);
+    }
+
+    #[test]
+    fn dropped_tracks_are_neither_copied_nor_validated() {
+        let mut gops = simple_gops(2);
+        // Track 2 has a broken packet (zero duration, negative pts).
+        let mut broken = audio_pkt(2, 3);
+        broken.duration = 0;
+        broken.pts = -5;
+        let mut g = (*gops[0]).clone();
+        g.push(broken);
+        gops[0] = Arc::new(g);
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, owned("a", "A"));
+        timeline.set(2, 0, None);
+        let plan =
+            plan_clip_with_timeline(&layout(2), &gops, ms(2000), ms(6000), &timeline).unwrap();
+        assert_eq!(audio_ids(&plan), [1]);
+        // No packet of the dropped track was cloned into the plan; the kept
+        // track's payloads are shared with the buffer.
+        let strong = |track: u8| {
+            gops.iter()
+                .flat_map(|gop| gop.packets.iter())
+                .filter(|packet| packet.track == track)
+                .map(|packet| Arc::strong_count(&packet.data))
+                .max()
+                .unwrap()
+        };
+        assert_eq!(strong(2), 1);
+        assert_eq!(strong(1), 2);
+        // The same packet on a kept track is still rejected.
+        timeline.set(2, 1, owned("b", "B"));
+        let result = plan_clip_with_timeline(&layout(2), &gops, ms(2000), ms(6000), &timeline);
+        assert!(matches!(result, Err(ReplayError::Invalid(_))));
+    }
+
+    #[test]
+    fn packets_for_unknown_tracks_are_invalid_even_if_nothing_is_kept() {
+        let mut gops = simple_gops(1);
+        let mut g = (*gops[0]).clone();
+        let mut stray = audio_pkt(1, 0);
+        stray.track = 5;
+        g.push(stray);
+        gops[0] = Arc::new(g);
+        let mut timeline = TrackTimeline::new();
+        timeline.set(1, 0, None);
+        let result = plan_clip_with_timeline(&layout(1), &gops, ms(2000), ms(6000), &timeline);
+        assert!(matches!(result, Err(ReplayError::Invalid(_))));
     }
 
     pub(super) fn b_frame_gops() -> Vec<Arc<Gop>> {

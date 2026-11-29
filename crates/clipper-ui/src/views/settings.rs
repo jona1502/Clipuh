@@ -1440,10 +1440,7 @@ impl ClipperWindow {
                     TAB_AUDIO,
                     window,
                     cx,
-                    |this, on, cx| {
-                        this.config.audio.separate_tracks = on;
-                        this.persist_config(cx);
-                    },
+                    |this, on, cx| this.set_separate_tracks(on, cx),
                 ))
                 .child(mixer),
         )

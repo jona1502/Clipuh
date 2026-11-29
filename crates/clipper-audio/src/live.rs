@@ -8,13 +8,45 @@
 //! the matching sources. Video capture, the encoder and the replay buffer are
 //! never touched.
 //!
-//! The encoder's audio topology (the mix plus, with separate tracks, one
-//! isolated track per source planned at session start) cannot change while
-//! the session runs: an MP4/replay packet stream cannot gain tracks midway.
-//! Each isolated output therefore stays owned by the source it was created
-//! for. A source added later feeds the mix only (its own track starts with
-//! the next session) unless it owned an output at start; a removed source
-//! leaves its output silent.
+//! Two layouts of the encoder's isolated outputs exist:
+//!
+//! * Fixed ([`LiveRouting::new`], manual recordings and the audio test): the
+//!   outputs (the mix plus, with separate tracks, one isolated track per
+//!   source planned at session start) cannot change while the session runs,
+//!   because an MP4 stream cannot gain tracks midway. Each isolated output
+//!   stays owned by the source it was created for. A source added later feeds
+//!   the mix only (its own track starts with the next session) unless it owned
+//!   an output at start; a removed source leaves its output silent.
+//! * Slots ([`LiveRouting::replay`], instant replay): the encoder always has
+//!   [`REPLAY_SLOTS`] reserve outputs, and which source feeds a slot changes
+//!   while the session runs. With separate tracks on, every running source
+//!   owns one slot (see below); switching them off and on again moves the
+//!   running sources between their slots and the mix-only state without
+//!   restarting any capture ([`LiveRouting::set_separate`]). Every change of
+//!   who owns a slot is reported as a [`SlotChange`] on the session timeline,
+//!   so that exported clips name their tracks after what they contain.
+//!
+//! Slot rules. A source takes (1) the slot it owned last, if that is free,
+//! else (2) a slot that was never used, else (3) the one released longest ago
+//! (a slot that still carries a tail is the last choice). A kept track never
+//! changes slots, whatever else changes; a track that is stopped and started
+//! again for the same source (another device, other exclusions, another
+//! application) is again the source's former slot. A failed start claims no
+//! slot.
+//!
+//! Tails. A removed or replaced track stops capturing at once, but samples it
+//! already delivered are still rendered for a short time (about the mixer's
+//! 80 ms jitter headroom), and an output that moves fades out over one block.
+//! Neither may end up in the next owner's isolated track, nor be cut off, nor
+//! be left out of the timeline. A slot therefore counts as released only once
+//! the mixer no longer renders anything into it
+//! ([`TimelineMixer::output_in_use`]); a source that has to take a slot that
+//! still carries a tail owns it right away, but is attached to its output
+//! only after the tail ended (until then it is in the mix only), and the slot
+//! changes owner on the timeline at that moment. [`LiveRouting::settle`]
+//! performs this after every rendering step. Prefering another free slot
+//! avoids the wait; only when all other slots are taken (a source replaced
+//! while four run) is it unavoidable.
 //!
 //! Platform independent: the capture backend is a trait, so the logic is
 //! tested with a fake backend and the real [`TimelineMixer`].
@@ -22,6 +54,10 @@
 use crate::mixer::TimelineMixer;
 use crate::routing::{self, PlannedTrack, RoutingPlan};
 use crate::types::AudioError;
+
+/// Isolated reserve outputs ("slots") of a replay session: the encoder's
+/// audio layout is the mix plus this many tracks, whatever runs.
+pub const REPLAY_SLOTS: usize = 4;
 
 /// Starts and stops capture tracks. Implemented by the WASAPI engine.
 pub trait TrackBackend {
@@ -55,38 +91,377 @@ impl Change {
     }
 }
 
-/// Running tracks of a session and the session's fixed isolated outputs.
+/// The source that feeds a slot, as the session timeline names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotOwner {
+    /// Mixer source id.
+    pub source: u32,
+    /// What the source captures ([`PlannedTrack::owner_key`]).
+    pub key: String,
+    /// Track name ([`TrackContent::label`](crate::types::TrackContent::label)).
+    pub label: String,
+}
+
+impl SlotOwner {
+    fn of(track: &LiveTrack) -> Self {
+        Self {
+            source: track.planned.source,
+            key: track.planned.owner_key(),
+            label: track.planned.content.label(),
+        }
+    }
+}
+
+/// From `at` on, isolated slot `slot` (0-based) is fed by `owner`, or by
+/// nobody. `at` is session time ([`TimelineMixer::position_ticks`]): the time
+/// of the first output sample the change applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotChange {
+    pub slot: usize,
+    pub owner: Option<SlotOwner>,
+    pub at: i64,
+}
+
+/// One reserve slot of a replay session.
+#[derive(Clone, Debug, Default)]
+struct SlotState {
+    /// Running track (mixer source index) that owns the slot.
+    holder: Option<usize>,
+    /// The holder's mixer output is this slot. `false` while a tail of the
+    /// slot's previous owner is still being rendered.
+    attached: bool,
+    /// What the timeline says right now.
+    published: Option<SlotOwner>,
+    /// Source that owned the slot last.
+    last_source: Option<u32>,
+    /// Counter value when the slot was last released; 0 = never used.
+    released: u64,
+}
+
+/// A slot without a holder, as the choice of a slot sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Candidate {
+    slot: usize,
+    last_source: Option<u32>,
+    released: u64,
+    /// Still renders a tail or a fade.
+    busy: bool,
+}
+
+/// The slot `source` takes: its former one, else a never used one, else the
+/// one released longest ago, slots with a tail last. Pure.
+fn pick_slot(candidates: &[Candidate], source: u32) -> Option<usize> {
+    candidates
+        .iter()
+        .min_by_key(|c| {
+            if c.last_source == Some(source) {
+                // The most recently released one if it owned several.
+                (0, false, u64::MAX - c.released, c.slot)
+            } else if c.released == 0 {
+                (1, false, 0, c.slot)
+            } else {
+                (2, c.busy, c.released, c.slot)
+            }
+        })
+        .map(|c| c.slot)
+}
+
+#[derive(Clone, Debug)]
+struct Slots {
+    /// Separate tracks are on: every running source owns a slot.
+    separate: bool,
+    slots: [SlotState; REPLAY_SLOTS],
+    /// Release counter (`SlotState::released`).
+    clock: u64,
+    changes: Vec<SlotChange>,
+}
+
+impl Slots {
+    fn new(separate: bool) -> Self {
+        Self {
+            separate,
+            slots: Default::default(),
+            clock: 0,
+            changes: Vec::new(),
+        }
+    }
+
+    fn slot_of_track(&self, index: usize) -> Option<usize> {
+        self.slots.iter().position(|s| s.holder == Some(index))
+    }
+
+    fn candidates(&self, mixer: &TimelineMixer) -> Vec<Candidate> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.holder.is_none())
+            .map(|(slot, s)| Candidate {
+                slot,
+                last_source: s.last_source,
+                released: s.released,
+                busy: mixer.output_in_use(slot),
+            })
+            .collect()
+    }
+
+    /// Gives `track` a slot. The mixer output is set right away when nothing
+    /// renders into the slot any more, else later by `settle`. Returns the
+    /// output to create the mixer source with.
+    fn claim(&mut self, track: &LiveTrack, mixer: &TimelineMixer) -> Option<usize> {
+        if !self.separate {
+            return None;
+        }
+        let slot = pick_slot(&self.candidates(mixer), track.planned.source)?;
+        let free = !mixer.output_in_use(slot);
+        let state = &mut self.slots[slot];
+        state.holder = Some(track.index);
+        state.attached = free;
+        free.then_some(slot)
+    }
+
+    /// The holder of `slot` gives it up (its track is stopped or switched to
+    /// the mix only).
+    fn release(&mut self, slot: usize, source: u32) {
+        self.clock += 1;
+        let state = &mut self.slots[slot];
+        state.holder = None;
+        state.attached = false;
+        state.last_source = Some(source);
+        state.released = self.clock;
+    }
+}
+
+/// Running tracks of a session and what feeds the isolated outputs.
 #[derive(Clone, Debug, Default)]
 pub struct LiveRouting {
     tracks: Vec<LiveTrack>,
+    layout: Layout,
+}
+
+#[derive(Clone, Debug)]
+enum Layout {
     /// Source id owning each isolated output, fixed at session start.
-    outputs: Vec<u32>,
+    Fixed(Vec<u32>),
+    Slots(Box<Slots>),
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self::Fixed(Vec::new())
+    }
 }
 
 impl LiveRouting {
-    /// The tracks a session started with. With `separate` each owns the
-    /// isolated output of its position (encoder stream `position + 1`).
+    /// The tracks a session with fixed outputs started with. With `separate`
+    /// each owns the isolated output of its position (encoder stream
+    /// `position + 1`).
     pub fn new(tracks: Vec<LiveTrack>, separate: bool) -> Self {
         let outputs = if separate {
             tracks.iter().map(|t| t.planned.source).collect()
         } else {
             Vec::new()
         };
-        Self { tracks, outputs }
+        Self {
+            tracks,
+            layout: Layout::Fixed(outputs),
+        }
+    }
+
+    /// The tracks a replay session started with, on [`REPLAY_SLOTS`] slots.
+    /// With `separate` the first tracks own the slots in order (as the first
+    /// [`SlotChange`]s, at time 0, report). More tracks than slots cannot be
+    /// planned; any surplus feeds the mix only.
+    pub fn replay(tracks: Vec<LiveTrack>, separate: bool) -> Self {
+        let mut slots = Slots::new(separate);
+        if separate {
+            for (slot, track) in tracks.iter().take(REPLAY_SLOTS).enumerate() {
+                let owner = SlotOwner::of(track);
+                let state = &mut slots.slots[slot];
+                state.holder = Some(track.index);
+                state.attached = true;
+                state.published = Some(owner.clone());
+                slots.changes.push(SlotChange {
+                    slot,
+                    owner: Some(owner),
+                    at: 0,
+                });
+            }
+        }
+        Self {
+            tracks,
+            layout: Layout::Slots(Box::new(slots)),
+        }
     }
 
     pub fn tracks(&self) -> &[LiveTrack] {
         &self.tracks
     }
 
-    /// Isolated output owned by `source`, if any.
+    /// Isolated output (0-based) `source` feeds, or is about to feed once a
+    /// tail has ended; `None` while it is in the mix only.
     pub fn output_of(&self, source: u32) -> Option<usize> {
-        self.outputs.iter().position(|s| *s == source)
+        match &self.layout {
+            Layout::Fixed(outputs) => outputs.iter().position(|s| *s == source),
+            Layout::Slots(slots) => {
+                let track = self.tracks.iter().find(|t| t.planned.source == source)?;
+                slots.slot_of_track(track.index)
+            }
+        }
     }
 
     /// Isolated outputs of the session (fixed).
     pub fn outputs(&self) -> usize {
-        self.outputs.len()
+        match &self.layout {
+            Layout::Fixed(outputs) => outputs.len(),
+            Layout::Slots(_) => REPLAY_SLOTS,
+        }
+    }
+
+    /// Whether the outputs are fixed at session start (manual recordings) and
+    /// not reassigned while it runs (replay slots).
+    pub fn has_fixed_outputs(&self) -> bool {
+        matches!(self.layout, Layout::Fixed(_))
+    }
+
+    /// Whether separate tracks are on (for fixed outputs: were at the start).
+    pub fn separate(&self) -> bool {
+        match &self.layout {
+            Layout::Fixed(outputs) => !outputs.is_empty(),
+            Layout::Slots(slots) => slots.separate,
+        }
+    }
+
+    /// Slot ownership changes since the last call, oldest first. Empty for
+    /// fixed outputs.
+    pub fn take_changes(&mut self) -> Vec<SlotChange> {
+        match &mut self.layout {
+            Layout::Fixed(_) => Vec::new(),
+            Layout::Slots(slots) => std::mem::take(&mut slots.changes),
+        }
+    }
+
+    /// Switches separate tracks on or off for the running sources of a slot
+    /// layout (no effect on fixed outputs). Off releases every slot (the
+    /// isolated send of each source fades out, the capture, gain, gate and the
+    /// mix are untouched). On gives each running source a slot: returning
+    /// sources their former slot first, then the others by the usual rules.
+    pub fn set_separate(&mut self, on: bool, mixer: &mut TimelineMixer) {
+        let Self { tracks, layout } = self;
+        let Layout::Slots(slots) = layout else {
+            return;
+        };
+        if slots.separate == on {
+            return;
+        }
+        slots.separate = on;
+        if !on {
+            for slot in 0..REPLAY_SLOTS {
+                let Some(index) = slots.slots[slot].holder else {
+                    continue;
+                };
+                if let Some(track) = tracks.iter().find(|t| t.index == index) {
+                    slots.release(slot, track.planned.source);
+                }
+                mixer.set_output(index, None);
+            }
+        } else {
+            // Returning sources first, so a newcomer never takes the former
+            // slot of a source that is switched on in the same step.
+            for returning in [true, false] {
+                for track in tracks.iter() {
+                    if slots.slot_of_track(track.index).is_some() {
+                        continue;
+                    }
+                    let source = track.planned.source;
+                    let has_former = slots
+                        .slots
+                        .iter()
+                        .any(|s| s.holder.is_none() && s.last_source == Some(source));
+                    if has_former != returning {
+                        continue;
+                    }
+                    let Some(slot) = pick_slot(&slots.candidates(mixer), source) else {
+                        continue;
+                    };
+                    let free = !mixer.output_in_use_by_other(slot, track.index);
+                    let state = &mut slots.slots[slot];
+                    state.holder = Some(track.index);
+                    state.attached = free;
+                    if free {
+                        mixer.set_output(track.index, Some(slot));
+                    }
+                }
+            }
+        }
+        self.settle(mixer);
+    }
+
+    /// Reports what ended and attaches what waited: a slot whose tail is
+    /// rendered is released on the timeline, a source that took a slot behind
+    /// a tail is attached to it and becomes its owner. Call after every
+    /// rendering step (and it runs after every change). Cheap.
+    pub fn settle(&mut self, mixer: &mut TimelineMixer) {
+        let Self { tracks, layout } = self;
+        let Layout::Slots(slots) = layout else {
+            return;
+        };
+        let at = mixer.position_ticks();
+        for slot in 0..REPLAY_SLOTS {
+            let state = &mut slots.slots[slot];
+            let holder = state
+                .holder
+                .and_then(|index| tracks.iter().find(|t| t.index == index));
+            match holder {
+                Some(track) => {
+                    if !state.attached && !mixer.output_in_use_by_other(slot, track.index) {
+                        mixer.set_output(track.index, Some(slot));
+                        state.attached = true;
+                    }
+                    let owner = SlotOwner::of(track);
+                    if state.attached && state.published.as_ref() != Some(&owner) {
+                        state.published = Some(owner.clone());
+                        slots.changes.push(SlotChange {
+                            slot,
+                            owner: Some(owner),
+                            at,
+                        });
+                    }
+                }
+                None => {
+                    if state.published.is_some() && !mixer.output_in_use(slot) {
+                        state.published = None;
+                        slots.changes.push(SlotChange {
+                            slot,
+                            owner: None,
+                            at,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::apply`] for the plan `next` with separate tracks `separate`:
+    /// switching them off takes effect before the changes (nobody is given a
+    /// slot), switching them on after (every running source, new ones
+    /// included, gets one, returning sources their former slot).
+    pub fn update(
+        &mut self,
+        next: &RoutingPlan,
+        separate: bool,
+        backend: &mut dyn TrackBackend,
+        mixer: &mut TimelineMixer,
+        gain_of: impl Fn(u32) -> f32,
+        admit: impl Fn(&PlannedTrack) -> Result<(), String>,
+    ) -> Change {
+        if !separate {
+            self.set_separate(false, mixer);
+        }
+        let change = self.apply(next, backend, mixer, gain_of, admit);
+        if separate {
+            self.set_separate(true, mixer);
+        }
+        change
     }
 
     /// Moves the running capture to `next`. `gain_of(source)` is the linear
@@ -96,6 +471,8 @@ impl LiveRouting {
     /// audio; the affected source alone has a short gap while the new stream
     /// opens). Stopped tracks keep their already captured tail; new tracks
     /// contribute from their first packet on, on the session's QPC timeline.
+    /// With slots, new tracks claim one if separate tracks are on (see the
+    /// module documentation); kept tracks never change slots.
     pub fn apply(
         &mut self,
         next: &RoutingPlan,
@@ -111,6 +488,11 @@ impl LiveRouting {
             let track = self.tracks.remove(position);
             backend.remove_track(track.index);
             mixer.retire_source(track.index);
+            if let Layout::Slots(slots) = &mut self.layout
+                && let Some(slot) = slots.slot_of_track(track.index)
+            {
+                slots.release(slot, track.planned.source);
+            }
             change.removed.push(track);
         }
         change.removed.reverse();
@@ -121,12 +503,14 @@ impl LiveRouting {
             }
             match backend.add_track(&planned) {
                 Ok(index) => {
-                    mixer.add_source(
-                        index,
-                        gain_of(planned.source),
-                        self.output_of(planned.source),
-                    );
                     let track = LiveTrack { index, planned };
+                    let output = match &mut self.layout {
+                        Layout::Fixed(outputs) => {
+                            outputs.iter().position(|s| *s == track.planned.source)
+                        }
+                        Layout::Slots(slots) => slots.claim(&track, mixer),
+                    };
+                    mixer.add_source(index, gain_of(track.planned.source), output);
                     self.tracks.push(track.clone());
                     change.added.push(track);
                 }
@@ -140,6 +524,7 @@ impl LiveRouting {
                 .position(|p| *p == t.planned)
                 .unwrap_or(usize::MAX)
         });
+        self.settle(mixer);
         change
     }
 }
@@ -248,6 +633,50 @@ mod tests {
 
     fn sources(live: &LiveRouting) -> Vec<u32> {
         live.tracks().iter().map(|t| t.planned.source).collect()
+    }
+
+    fn candidate(slot: usize, last: Option<u32>, released: u64, busy: bool) -> Candidate {
+        Candidate {
+            slot,
+            last_source: last,
+            released,
+            busy,
+        }
+    }
+
+    /// The slot choice: former slot, then never used, then released longest
+    /// ago, slots that still carry a tail last, and nothing when full.
+    #[test]
+    fn pick_slot_follows_the_documented_order() {
+        let free = [
+            candidate(0, Some(7), 3, false),
+            candidate(1, Some(8), 1, false),
+            candidate(2, None, 0, false),
+            candidate(3, Some(9), 2, false),
+        ];
+        assert_eq!(pick_slot(&free, 8), Some(1), "former slot");
+        assert_eq!(pick_slot(&free, 5), Some(2), "never used first");
+        let used = [free[0], free[1], free[3]];
+        assert_eq!(pick_slot(&used, 5), Some(1), "released longest ago");
+        let busy_oldest = [
+            candidate(0, Some(7), 3, false),
+            candidate(1, Some(8), 1, true),
+        ];
+        assert_eq!(
+            pick_slot(&busy_oldest, 5),
+            Some(0),
+            "a tail is the last choice"
+        );
+        let only_busy = [candidate(1, Some(8), 1, true)];
+        assert_eq!(pick_slot(&only_busy, 5), Some(1), "unavoidable reuse");
+        assert_eq!(pick_slot(&only_busy, 8), Some(1));
+        assert_eq!(pick_slot(&[], 5), None);
+        // Several former slots: the most recently released one.
+        let twice = [
+            candidate(0, Some(5), 2, false),
+            candidate(1, Some(5), 6, false),
+        ];
+        assert_eq!(pick_slot(&twice, 5), Some(1));
     }
 
     const MS: i64 = TICKS_PER_SECOND / 1000;
@@ -379,7 +808,7 @@ mod tests {
         );
         assert!(matches!(
             change.added[0].planned.stream,
-            crate::routing::StreamPlan::DesktopComposite(_)
+            crate::routing::StreamPlan::DesktopRemainder { .. }
         ));
         assert_eq!(sources(&live), [1, 2, 3]);
     }

@@ -281,6 +281,11 @@ impl LevelCell {
         f32::from_bits(self.held.swap(0, Ordering::Relaxed))
     }
 
+    /// Latches that the source of this track was lost or failed.
+    pub fn mark_failed(&self) {
+        self.source_failed.store(1, Ordering::Release);
+    }
+
     pub fn source_failed(&self) -> bool {
         self.source_failed.load(Ordering::Acquire) != 0
     }
@@ -291,6 +296,18 @@ impl LevelCell {
             rms: f32::from_bits(self.rms.load(Ordering::Relaxed)),
         }
     }
+}
+
+/// Everything a capture thread is started with.
+struct Launch {
+    track: usize,
+    channels: u16,
+    source: Box<dyn StreamSource>,
+    producer: AudioProducer,
+    levels: Arc<LevelCell>,
+    events: SyncSender<AudioEvent>,
+    wake: Option<SyncSender<()>>,
+    latch_failures: bool,
 }
 
 /// A running capture thread. Dropping it signals stop and joins.
@@ -325,8 +342,55 @@ impl StreamThread {
         events: SyncSender<AudioEvent>,
         wake: Option<SyncSender<()>>,
     ) -> Result<Self, AudioError> {
+        Self::launch(Launch {
+            track,
+            channels,
+            source,
+            producer,
+            levels,
+            events,
+            wake,
+            latch_failures: true,
+        })
+    }
+
+    /// Spawns one stream of a multi-stream track (see [`crate::parts`]).
+    /// Its events go to the track's worker, which judges them, and the
+    /// failure latch of `levels` is left alone: a part whose process exits
+    /// is routine, only the worker knows whether the track is lost. Peaks
+    /// and levels still go to `levels`.
+    pub fn spawn_part(
+        part: usize,
+        source: Box<dyn StreamSource>,
+        producer: AudioProducer,
+        levels: Arc<LevelCell>,
+        events: SyncSender<AudioEvent>,
+        wake: Option<SyncSender<()>>,
+    ) -> Result<Self, AudioError> {
+        Self::launch(Launch {
+            track: part,
+            channels: 2,
+            source,
+            producer,
+            levels,
+            events,
+            wake,
+            latch_failures: false,
+        })
+    }
+
+    fn launch(launch: Launch) -> Result<Self, AudioError> {
+        let Launch {
+            track,
+            channels,
+            mut source,
+            producer,
+            levels,
+            events,
+            wake,
+            latch_failures,
+        } = launch;
         let stop = Arc::new(OwnedHandle::new_event(true)?);
-        let mut source = source;
         source.set_stop_handle(stop.duplicate()?);
         let worker = Worker {
             track,
@@ -336,6 +400,7 @@ impl StreamThread {
             levels,
             events,
             wake,
+            latch_failures,
             stop: Arc::clone(&stop),
             overflow_frames: 0,
             overflow_reported: Instant::now(),
@@ -415,6 +480,8 @@ struct Worker {
     levels: Arc<LevelCell>,
     events: SyncSender<AudioEvent>,
     wake: Option<SyncSender<()>>,
+    /// Latch Failed/SourceLost in `levels` (off for parts of a track).
+    latch_failures: bool,
     stop: Arc<OwnedHandle>,
     overflow_frames: u64,
     overflow_reported: Instant,
@@ -446,11 +513,13 @@ impl Drop for Mmcss {
 
 impl Worker {
     fn emit(&self, event: AudioEvent) {
-        if matches!(
-            event,
-            AudioEvent::Failed { .. } | AudioEvent::SourceLost { .. }
-        ) {
-            self.levels.source_failed.store(1, Ordering::Release);
+        if self.latch_failures
+            && matches!(
+                event,
+                AudioEvent::Failed { .. } | AudioEvent::SourceLost { .. }
+            )
+        {
+            self.levels.mark_failed();
         }
         let _ = self.events.try_send(event);
         if let Some(wake) = &self.wake {

@@ -21,6 +21,7 @@ use crate::error::ReplayError;
 use crate::gop::Gop;
 use crate::packet::{EncodedPacket, StreamLayout, Ticks};
 use crate::ram::{PushOutcome, RamTier};
+use crate::timeline::TrackTimeline;
 
 /// Spill jobs that may wait for the spill thread before `push` falls back to
 /// the hard RAM cap.
@@ -119,6 +120,18 @@ pub struct ReplaySnapshot {
     pub requested: Duration,
     /// Newest presentation time covered by the snapshot (exclusive end).
     pub end_pts: Ticks,
+    /// Who owned each audio track over time. Empty (every track keeps its
+    /// layout label) until the session sets it, see [`Self::with_timeline`].
+    pub timeline: TrackTimeline,
+}
+
+impl ReplaySnapshot {
+    /// The snapshot with `timeline` (a cheap shared clone is enough).
+    #[must_use]
+    pub fn with_timeline(mut self, timeline: TrackTimeline) -> Self {
+        self.timeline = timeline;
+        self
+    }
 }
 
 /// Spill backend living on the spill thread.
@@ -412,6 +425,7 @@ impl Core {
             gops,
             requested: duration,
             end_pts,
+            timeline: TrackTimeline::default(),
         })
     }
 

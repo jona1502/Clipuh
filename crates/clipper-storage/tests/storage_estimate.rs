@@ -31,7 +31,9 @@ memory_limit_megabytes = 64
         [90_720_000, 181_440_000, 362_880_000, 907_200_000]
     );
     assert_eq!(projection.replay_duration_seconds, 120);
-    assert_eq!(projection.replay.total_bytes, 362_880_000);
+    // The buffer holds all five audio tracks (960 kbps), a clip only the written one.
+    assert_eq!(projection.replay_audio_tracks, 5);
+    assert_eq!(projection.replay.total_bytes, 374_400_000);
     assert_eq!(projection.replay.ram_budget_bytes, 67_108_864);
-    assert_eq!(projection.replay.estimated_ssd_bytes, 295_771_136);
+    assert_eq!(projection.replay.estimated_ssd_bytes, 307_291_136);
 }
