@@ -27,6 +27,21 @@ process: [docs/versioning.md](docs/versioning.md).
 - Audio sources that failed to open or lost their device reconnect automatically.
 - An automatic replay restart keeps the audio settings and replay length changed
   since the replay was started.
+- Sources added while Instant Replay runs get their own track right away when
+  separate tracks are on, and turning separate tracks on or off takes effect
+  immediately. Instant Replay can also start without any audio source and record
+  sources added later.
+- Saved replays contain only the audio tracks that were used, named after their
+  sources. A track that several sources used in turn lists all of them, for
+  example "Discord / Spotify".
+- The ID of a deleted audio source is not reused, so a new source can no longer
+  take over its track or name.
+- An application source records all separately started instances of the
+  application (up to 16) instead of just one, and Desktop Audio leaves all of them
+  out.
+- A selected output device is kept when applications are recorded separately.
+- Instant Replay adjusts its audio sources when the Windows default device changes,
+  so a device is neither left out nor recorded twice after the switch.
 
 ## [0.1.1] - 2026-11-20
 
