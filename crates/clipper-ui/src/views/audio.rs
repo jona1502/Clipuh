@@ -797,7 +797,7 @@ impl ClipperWindow {
                 "Added turned off: at most {MAX_RECORDED_AUDIO_SOURCES} sources can be recorded at once."
             )
         });
-        let id = self.config.audio.next_source_id();
+        let id = self.config.audio.allocate_source_id();
         self.config.audio.sources.push(AudioSourceSettings {
             id,
             kind,
