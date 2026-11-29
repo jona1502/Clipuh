@@ -25,8 +25,9 @@ use clipper_replay::disk::DiskConfig;
 use clipper_replay::error::ReplayError;
 use clipper_replay::hybrid::{ReplayBuffer, ReplayConfig, ReplaySnapshot};
 
+use crate::log;
 use crate::logic::{
-    Counters, Failure, FailureKind, OutputWatchdog, SlotTimeline, fit_output_size,
+    Counters, Failure, FailureKind, OutputWatchdog, SlotTimeline, clock_shift, fit_output_size,
     repeat_lag_ticks, replay_status, replay_warning, valid_replay_duration,
 };
 use crate::recording_audio::{AudioPlan, AudioReporter, RecordingAudio, session_window};
@@ -41,10 +42,6 @@ const MAX_FRAMES_PER_PUMP: usize = 4;
 const MAX_REPEATS_PER_PUMP: usize = 16;
 /// Longest wait for the first captured frame before the session gives up.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
-/// Audio is mixed this far behind real time (same as manual recording).
-const AUDIO_LAG_TICKS: i64 = 800_000;
-/// Audio/video clock gap that cannot be recovered.
-const MAX_CLOCK_GAP_TICKS: i64 = 10_000_000;
 
 /// A real frame waiting for the repeats that fill the slots before it.
 struct PendingFrame {
@@ -101,6 +98,9 @@ pub struct ReplayDiagnostics {
     /// discontinuity) and the largest such correction in 48 kHz frames.
     pub audio_resyncs: u64,
     pub audio_max_resync_frames: u64,
+    /// Stalls of the whole process (sleep/resume, a suspended process, a
+    /// blocked recorder thread) skipped by rebasing the session clock.
+    pub clock_shifts: u64,
 }
 
 pub struct ReplaySession {
@@ -346,8 +346,48 @@ impl ReplaySession {
         }
     }
 
+    /// Skips a stall of the whole process instead of ending the session: the
+    /// real time that passed without the recorder running is cut out of the
+    /// timelines (audio, video, frame pacer) by one shift, so the encoder, the
+    /// buffer and every submitted timestamp stay as they are and the footage
+    /// before and after the stall joins seamlessly. Nothing is invented for
+    /// it: repeating frames or silence for hours is not an option.
+    ///
+    /// Must run before new frames are taken: otherwise the first frame after
+    /// the stall would open a huge gap. Only once the video has started (it
+    /// defines the end the clock is compared with), with or without audio.
+    fn skip_stall(&mut self) -> Result<(), Failure> {
+        if self.video_start.is_none() {
+            return Ok(());
+        }
+        let end = self.timeline.end_ticks();
+        let now = clipper_audio::windows::qpc_now_ticks() - self.origin;
+        let Some(shift) = clock_shift(now, end) else {
+            return Ok(());
+        };
+        // A frame waiting for its slot was captured before the stall.
+        if self.pending.take().is_some() {
+            self.counters.dropped += 1;
+        }
+        // Audio first, up to the old video end, with the very same shift.
+        let audio = match &mut self.audio {
+            Some(audio) => audio.rebase(&mut self.encoder, end, shift),
+            None => Ok(()),
+        };
+        self.origin += shift;
+        self.pacer.rebase(shift);
+        self.diagnostics.clock_shifts += 1;
+        log(format_args!(
+            "replay: clock stalled for {:.1} s; skipped (shift {})",
+            shift as f64 / 10_000_000.0,
+            self.diagnostics.clock_shifts
+        ));
+        audio.map_err(other_failure)
+    }
+
     /// One bounded service step: frames, repeated frames, audio, packets.
     pub fn pump(&mut self) -> Result<(), Failure> {
+        self.skip_stall()?;
         let interval = self.pacer.interval();
         if self.video_start.is_none()
             && !self.encoder.has_frame()
@@ -520,14 +560,8 @@ impl ReplaySession {
         repeats_left: &mut usize,
     ) -> Result<(), Failure> {
         let now = clipper_audio::windows::qpc_now_ticks() - self.origin;
-        // Only meaningful once video exists: without a first frame the video
-        // end stays 0 and the clocks cannot be compared.
-        if self.video_start.is_some()
-            && self.audio.is_some()
-            && now - AUDIO_LAG_TICKS - self.timeline.end_ticks() > MAX_CLOCK_GAP_TICKS
-        {
-            return Err(other_failure("the audio and video clocks drifted apart"));
-        }
+        // A larger gap between the clocks was skipped at the start of the
+        // step (`skip_stall`), so this only ever fills what is left.
         if self.pending.is_some() || !self.encoder.has_frame() {
             return Ok(());
         }
