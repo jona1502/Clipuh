@@ -310,8 +310,7 @@ impl TimelineMixer {
     /// the time base of the encoder's packets (not QPC), and the right time
     /// to record a change of what feeds an isolated output.
     pub fn position_ticks(&self) -> i64 {
-        (i128::from(self.position) * i128::from(TICKS_PER_SECOND) / i128::from(SAMPLE_RATE))
-            as i64
+        (i128::from(self.position) * i128::from(TICKS_PER_SECOND) / i128::from(SAMPLE_RATE)) as i64
     }
 
     /// Input `key` of source `index` ended (its stream stopped). Dropped once
@@ -944,11 +943,7 @@ mod tests {
         // The old output is still carrying the fade: in use.
         assert!(mixer.output_in_use(0));
         let blocks = render(&mut mixer, 300_000);
-        let (mix, old, new) = (
-            column(&blocks, 0),
-            column(&blocks, 1),
-            column(&blocks, 2),
-        );
+        let (mix, old, new) = (column(&blocks, 0), column(&blocks, 1), column(&blocks, 2));
         assert!(mix.iter().all(|v| *v == 0.5), "the mix is untouched");
         for i in 0..mix.len() {
             assert!((old[i] + new[i] - 0.5).abs() < 1e-4, "sample {i}");
@@ -981,7 +976,10 @@ mod tests {
         assert!(mixer.output_in_use(0));
         let rest = column(&render(&mut mixer, 300_000), 1);
         assert!(rest[0] >= last - 0.002, "no restart from silence");
-        assert!(rest.windows(2).all(|w| w[1] >= w[0] - 1e-6 && w[1] - w[0] < 0.002));
+        assert!(
+            rest.windows(2)
+                .all(|w| w[1] >= w[0] - 1e-6 && w[1] - w[0] < 0.002)
+        );
         assert_eq!(*rest.last().unwrap(), 0.5);
     }
 

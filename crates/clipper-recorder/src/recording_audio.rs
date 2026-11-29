@@ -92,7 +92,10 @@ const STALL_START_SLACK: i64 = 1_000_000;
 /// Track labels of an instant replay's encoder: the mix plus the reserve
 /// tracks, whatever the sources are (see [`crate::track_log`]).
 pub fn replay_labels() -> Vec<String> {
-    REPLAY_AUDIO_LABELS.iter().map(|l| (*l).to_owned()).collect()
+    REPLAY_AUDIO_LABELS
+        .iter()
+        .map(|l| (*l).to_owned())
+        .collect()
 }
 
 /// Mixer sources resolved against the session's capture source and the
@@ -2416,7 +2419,10 @@ mod tests {
         assert_eq!(slots_of(&audio, &[2, 3]), [Some(1), Some(2)]);
         let b_index = audio.tracks[0].index;
         // Separate tracks off: no slot, the capture keeps running.
-        audio.reconfigure_with(&replay_options(vec![b.clone(), c.clone()], false), &defaults);
+        audio.reconfigure_with(
+            &replay_options(vec![b.clone(), c.clone()], false),
+            &defaults,
+        );
         step(&mut audio, 5);
         assert_eq!(slots_of(&audio, &[2, 3]), [None, None]);
         assert_eq!(audio.tracks[0].index, b_index);
@@ -2475,7 +2481,10 @@ mod tests {
             ..NoiseGateSettings::default()
         };
         audio.set_noise_gate(1, gate);
-        assert_eq!(audio.plan.sources[0].gain_percent, 150, "the current options");
+        assert_eq!(
+            audio.plan.sources[0].gain_percent, 150,
+            "the current options"
+        );
         assert_eq!(audio.plan.sources[0].noise_gate, gate);
         // The toggle alone: the track number disappears and returns.
         let mut options = audio.plan.options();
@@ -2507,7 +2516,10 @@ mod tests {
         app_source.noise_gate = gate;
         options.sources = vec![app_source];
         audio.reconfigure_with(&options, &defaults);
-        assert_ne!(audio.tracks[0].index, first, "retargeting restarts the track");
+        assert_ne!(
+            audio.tracks[0].index, first,
+            "retargeting restarts the track"
+        );
         assert_eq!(audio.live.output_of(1), Some(0), "in the same slot");
         assert_eq!(audio.tracks[0].gain, 1.5);
     }
@@ -2603,7 +2615,10 @@ mod tests {
         let position = audio.mixer.position_ticks();
         assert!(position < 11 * SECOND, "contiguous: {position}");
         audio.reconfigure_with(
-            &replay_options(vec![ghost_mic(1), ghost_app(2, "clipper-nonexistent-b.exe")], true),
+            &replay_options(
+                vec![ghost_mic(1), ghost_app(2, "clipper-nonexistent-b.exe")],
+                true,
+            ),
             &defaults,
         );
         render_to(&mut audio, position + 5 * SECOND);

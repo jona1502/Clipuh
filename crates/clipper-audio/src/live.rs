@@ -242,7 +242,7 @@ pub struct LiveRouting {
 enum Layout {
     /// Source id owning each isolated output, fixed at session start.
     Fixed(Vec<u32>),
-    Slots(Slots),
+    Slots(Box<Slots>),
 }
 
 impl Default for Layout {
@@ -289,7 +289,7 @@ impl LiveRouting {
         }
         Self {
             tracks,
-            layout: Layout::Slots(slots),
+            layout: Layout::Slots(Box::new(slots)),
         }
     }
 
@@ -635,7 +635,6 @@ mod tests {
         live.tracks().iter().map(|t| t.planned.source).collect()
     }
 
-
     fn candidate(slot: usize, last: Option<u32>, released: u64, busy: bool) -> Candidate {
         Candidate {
             slot,
@@ -663,7 +662,11 @@ mod tests {
             candidate(0, Some(7), 3, false),
             candidate(1, Some(8), 1, true),
         ];
-        assert_eq!(pick_slot(&busy_oldest, 5), Some(0), "a tail is the last choice");
+        assert_eq!(
+            pick_slot(&busy_oldest, 5),
+            Some(0),
+            "a tail is the last choice"
+        );
         let only_busy = [candidate(1, Some(8), 1, true)];
         assert_eq!(pick_slot(&only_busy, 5), Some(1), "unavoidable reuse");
         assert_eq!(pick_slot(&only_busy, 8), Some(1));

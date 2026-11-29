@@ -2044,13 +2044,29 @@ mod tests {
     fn pending_hint_depends_on_how_the_session_takes_changes() {
         let states = running(&[1, 2]);
         for separate in [true, false] {
-            assert!(!topology_pending(&[1], separate, &states, AudioSession::Live));
-            assert!(!topology_pending(&[1, 2], separate, &states, AudioSession::Live));
+            assert!(!topology_pending(
+                &[1],
+                separate,
+                &states,
+                AudioSession::Live
+            ));
+            assert!(!topology_pending(
+                &[1, 2],
+                separate,
+                &states,
+                AudioSession::Live
+            ));
         }
         let fixed = AudioSession::Fixed { separate: true };
         assert!(!topology_pending(&[2, 1], true, &states, fixed));
-        assert!(topology_pending(&[1], true, &states, fixed), "a source left");
-        assert!(topology_pending(&[1, 2, 3], true, &states, fixed), "a source joined");
+        assert!(
+            topology_pending(&[1], true, &states, fixed),
+            "a source left"
+        );
+        assert!(
+            topology_pending(&[1, 2, 3], true, &states, fixed),
+            "a source joined"
+        );
         assert!(
             topology_pending(&[1, 2], false, &states, fixed),
             "the toggle alone applies to the next recording"

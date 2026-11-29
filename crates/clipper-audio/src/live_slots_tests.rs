@@ -178,8 +178,7 @@ impl Rig {
 
 fn owner_in(log: &[SlotChange], slot: usize, at: i64) -> Option<&SlotOwner> {
     log.iter()
-        .filter(|c| c.slot == slot && c.at <= at)
-        .next_back()
+        .rfind(|c| c.slot == slot && c.at <= at)
         .and_then(|c| c.owner.as_ref())
 }
 
@@ -226,7 +225,10 @@ fn a_new_source_takes_a_never_used_slot_before_a_released_one() {
     let mut rig = Rig::start(&[desktop(1), mic(2)], true);
     rig.update(&[desktop(1)], true);
     rig.run(100);
-    assert_eq!(rig.changes_of(1), [(0, Some(2)), (rig.log_time(1, 1), None)]);
+    assert_eq!(
+        rig.changes_of(1),
+        [(0, Some(2)), (rig.log_time(1, 1), None)]
+    );
     rig.update(&[desktop(1), app(3, "a.exe")], true);
     // Slot 2 was never used; slot 1 was released a moment ago.
     // (The desktop is reshaped (excluding a.exe): it keeps slot 0.)
@@ -236,7 +238,12 @@ fn a_new_source_takes_a_never_used_slot_before_a_released_one() {
 impl Rig {
     /// Session time of the `n`th change of `slot`.
     fn log_time(&self, slot: usize, n: usize) -> i64 {
-        self.log.iter().filter(|c| c.slot == slot).nth(n).unwrap().at
+        self.log
+            .iter()
+            .filter(|c| c.slot == slot)
+            .nth(n)
+            .unwrap()
+            .at
     }
 }
 
@@ -244,7 +251,10 @@ impl Rig {
 fn when_all_slots_were_used_the_one_released_longest_ago_is_taken() {
     let sources = [mic(1), mic_device(2), mic_device(3), mic_device(4)];
     let mut rig = Rig::start(&sources, true);
-    assert_eq!(slots_of(&rig, &[1, 2, 3, 4]), [Some(0), Some(1), Some(2), Some(3)]);
+    assert_eq!(
+        slots_of(&rig, &[1, 2, 3, 4]),
+        [Some(0), Some(1), Some(2), Some(3)]
+    );
     // Release slot 2 first, then slot 0.
     rig.update(&[mic(1), mic_device(2), mic_device(4)], true);
     rig.run(100);
@@ -272,7 +282,11 @@ fn a_returning_source_takes_its_former_slot_if_it_is_free() {
     rig.update(&[mic(1), mic_device(3), mic_device(5)], true);
     assert_eq!(rig.slot_of(5), Some(3));
     rig.update(&[mic(1), mic_device(3), mic_device(5), mic_device(2)], true);
-    assert_eq!(rig.slot_of(2), Some(1), "the returning source's former slot");
+    assert_eq!(
+        rig.slot_of(2),
+        Some(1),
+        "the returning source's former slot"
+    );
     // The former slot is taken by someone else meanwhile: another one is used.
     rig.update(&[mic(1), mic_device(3), mic_device(5)], true);
     rig.run(100);
@@ -280,8 +294,15 @@ fn a_returning_source_takes_its_former_slot_if_it_is_free() {
     assert_eq!(rig.slot_of(6), Some(1), "the only free slot");
     rig.update(&[mic_device(3), mic_device(5), mic_device(6)], true);
     rig.run(100);
-    rig.update(&[mic_device(3), mic_device(5), mic_device(6), mic_device(2)], true);
-    assert_eq!(rig.slot_of(2), Some(0), "former slot taken, the free one is used");
+    rig.update(
+        &[mic_device(3), mic_device(5), mic_device(6), mic_device(2)],
+        true,
+    );
+    assert_eq!(
+        rig.slot_of(2),
+        Some(0),
+        "former slot taken, the free one is used"
+    );
     assert_eq!(slots_of(&rig, &[3, 5, 6]), [Some(2), Some(3), Some(1)]);
 }
 
@@ -352,14 +373,20 @@ fn replacing_a_source_with_all_slots_taken_defers_the_new_owner_behind_the_tail(
     }
     // Slot 1 carried the old source up to its last sample, then the new one.
     let (old, new): (Vec<_>, Vec<_>) = blocks.iter().partition(|(t, _)| *t < 100 * MS);
-    assert!(old.iter().all(|(_, f)| (f[1] / f[0] - 2.0).abs() < 1e-3), "{old:?}");
+    assert!(
+        old.iter().all(|(_, f)| (f[1] / f[0] - 2.0).abs() < 1e-3),
+        "{old:?}"
+    );
     assert_eq!(old.len(), 7, "the 70 ms tail was rendered, not cut off");
     // After the tail only silence and then the new source, never a sum.
     for (_, f) in &new {
         let nine = f[0] > 0.0 && (f[1] / f[0] - 9.0).abs() < 1e-2;
         assert!(nine || f[0] == 0.0 || f[0] < 0.1, "{f:?}");
     }
-    assert!(new.iter().any(|(_, f)| f[0] > 0.0), "the new owner is heard");
+    assert!(
+        new.iter().any(|(_, f)| f[0] > 0.0),
+        "the new owner is heard"
+    );
     // The timeline: old owner until the tail was gone, then the new one.
     let changes = rig.changes_of(1);
     assert_eq!(changes.len(), 2, "{changes:?}");
@@ -495,7 +522,10 @@ fn retargeting_keeps_the_slot_with_a_new_owner_key_after_the_tail() {
     assert_ne!(new_owner.key, old_owner.key, "retargeting is a new owner");
     assert_eq!(new_owner.source, 2);
     assert_eq!(new_owner.label, "b.exe");
-    assert!(changes[1].0 >= 60 * MS, "the old tail stays with the old owner");
+    assert!(
+        changes[1].0 >= 60 * MS,
+        "the old tail stays with the old owner"
+    );
 }
 
 #[test]
@@ -506,7 +536,10 @@ fn desktop_variants_keep_one_key_and_one_slot() {
     assert_eq!(label, "Desktop (full mix)");
     rig.update(&[desktop(1), mic(2), app(3, "a.exe")], true);
     rig.run(100);
-    rig.update(&[desktop(1), mic(2), app(3, "a.exe"), app(4, "b.exe")], true);
+    rig.update(
+        &[desktop(1), mic(2), app(3, "a.exe"), app(4, "b.exe")],
+        true,
+    );
     rig.run(100);
     rig.update(&[desktop(1), mic(2)], true);
     rig.run(100);
@@ -518,9 +551,16 @@ fn desktop_variants_keep_one_key_and_one_slot() {
         .filter_map(|c| c.owner.as_ref())
         .collect();
     assert!(owners.len() >= 4, "the label changes are recorded");
-    assert!(owners.iter().all(|o| o.key == key), "one key for all variants");
+    assert!(
+        owners.iter().all(|o| o.key == key),
+        "one key for all variants"
+    );
     assert!(owners.iter().any(|o| o.label == "Desktop (without a.exe)"));
-    assert!(owners.iter().any(|o| o.label == "Desktop (without a.exe, b.exe)"));
+    assert!(
+        owners
+            .iter()
+            .any(|o| o.label == "Desktop (without a.exe, b.exe)")
+    );
     assert_eq!(owners.last().unwrap().label, "Desktop (full mix)");
 }
 
@@ -539,7 +579,10 @@ fn a_device_change_restarts_the_track_but_keeps_the_slot() {
         .filter_map(|c| c.owner.as_ref())
         .collect();
     assert_eq!(owners.len(), 2);
-    assert_ne!(owners[0].key, owners[1].key, "another device is what it captures");
+    assert_ne!(
+        owners[0].key, owners[1].key,
+        "another device is what it captures"
+    );
     assert_eq!(owners[0].label, owners[1].label);
 }
 
@@ -684,8 +727,7 @@ fn a_thousand_random_changes_keep_every_invariant() {
             let upto = target_ms + 20;
             for ms in (start..upto).step_by(1) {
                 let packet: Vec<f32> = (0..48).flat_map(|_| [0.1, 0.1 * ratio]).collect();
-                rig.mixer
-                    .push(*index, (ms + shift_ms) * MS, 2, &packet);
+                rig.mixer.push(*index, (ms + shift_ms) * MS, 2, &packet);
             }
             *from = upto.max(*from);
         }
@@ -716,7 +758,10 @@ fn a_thousand_random_changes_keep_every_invariant() {
                 Some(source),
                 "step {step}: slot {slot} at {time} carries source {source} but the timeline disagrees"
             );
-            assert!(frame[0] <= 0.1 + 1e-4, "step {step}: doubled signal {frame:?}");
+            assert!(
+                frame[0] <= 0.1 + 1e-4,
+                "step {step}: doubled signal {frame:?}"
+            );
         }
         assert_eq!(rig.mixer.late_frames(), 0, "step {step}");
 
@@ -745,7 +790,10 @@ fn a_thousand_random_changes_keep_every_invariant() {
             check_settled(&rig, step);
         }
     }
-    assert!(checked_blocks > 2000, "the run exercised audio: {checked_blocks}");
+    assert!(
+        checked_blocks > 2000,
+        "the run exercised audio: {checked_blocks}"
+    );
     assert!(rig.log.len() > 200, "{} changes", rig.log.len());
 }
 
@@ -795,7 +843,10 @@ fn check_static_invariants(rig: &Rig, step: usize) {
             .filter(|c| c.slot == slot)
             .map(|c| c.at)
             .collect();
-        assert!(times.windows(2).all(|w| w[0] <= w[1]), "step {step}: {times:?}");
+        assert!(
+            times.windows(2).all(|w| w[0] <= w[1]),
+            "step {step}: {times:?}"
+        );
     }
 }
 
@@ -811,7 +862,11 @@ fn check_settled(rig: &Rig, step: usize) {
             .find(|t| rig.live.output_of(t.planned.source) == Some(slot));
         match holder {
             Some(track) => {
-                assert_eq!(logged, Some(track.planned.source), "step {step} slot {slot}");
+                assert_eq!(
+                    logged,
+                    Some(track.planned.source),
+                    "step {step} slot {slot}"
+                );
                 assert_eq!(
                     rig.mixer.output_of(track.index),
                     Some(slot),
@@ -846,6 +901,11 @@ fn check_settled(rig: &Rig, step: usize) {
     }
     // Without separate tracks nothing is owned.
     if !rig.live.separate() {
-        assert!(rig.live.tracks().iter().all(|t| rig.live.output_of(t.planned.source).is_none()));
+        assert!(
+            rig.live
+                .tracks()
+                .iter()
+                .all(|t| rig.live.output_of(t.planned.source).is_none())
+        );
     }
 }

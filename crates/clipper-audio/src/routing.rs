@@ -89,11 +89,12 @@ impl PlannedTrack {
             StreamPlan::ProcessInclude(ProcessTarget::Executable(exe)) => {
                 format!("app:{}", exe.to_ascii_lowercase())
             }
-            StreamPlan::EndpointLoopback(device)
-            | StreamPlan::DesktopRemainder { device, .. } => match device {
-                None => "desktop".to_owned(),
-                Some(id) => format!("desktop:{id}"),
-            },
+            StreamPlan::EndpointLoopback(device) | StreamPlan::DesktopRemainder { device, .. } => {
+                match device {
+                    None => "desktop".to_owned(),
+                    Some(id) => format!("desktop:{id}"),
+                }
+            }
         };
         format!("{}:{what}", self.source)
     }

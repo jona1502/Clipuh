@@ -182,9 +182,11 @@ mod tests {
     #[test]
     fn a_session_without_sources_writes_no_audio_track() {
         let log = TrackLog::new(false, &[]);
-        assert!(uses(&log, 0, 30 * SECOND)
-            .iter()
-            .all(|u| *u == TrackUse::Unused));
+        assert!(
+            uses(&log, 0, 30 * SECOND)
+                .iter()
+                .all(|u| *u == TrackUse::Unused)
+        );
     }
 
     #[test]
@@ -236,7 +238,10 @@ mod tests {
         let timeline = log.timeline();
         assert_eq!(timeline.resolve(1, 0, 2 * SECOND), TrackUse::Unused);
         assert_eq!(timeline.resolve(1, 2 * SECOND, 3 * SECOND), named("Mix"));
-        assert_eq!(timeline.resolve(1, 6 * SECOND, 6 * SECOND + 1), named("Mix"));
+        assert_eq!(
+            timeline.resolve(1, 6 * SECOND, 6 * SECOND + 1),
+            named("Mix")
+        );
         assert_eq!(
             timeline.resolve(1, 6 * SECOND + SECOND / 10, 9 * SECOND),
             TrackUse::Unused
@@ -396,9 +401,11 @@ mod tests {
         let mut s = Session::start();
         s.run(10);
         // 0-10 s: nothing planned.
-        assert!(uses(&s.log, 0, 10 * SECOND)
-            .iter()
-            .all(|u| *u == TrackUse::Unused));
+        assert!(
+            uses(&s.log, 0, 10 * SECOND)
+                .iter()
+                .all(|u| *u == TrackUse::Unused)
+        );
         s.change(&[mic(1)], true);
         s.run(10);
         s.change(&[mic(1), app(2, "b.exe")], true);

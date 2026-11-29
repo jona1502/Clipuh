@@ -1425,7 +1425,10 @@ mod tests {
         assert!(options.recording.audio.separate_tracks);
         let mut audio = options.recording.audio.clone();
         audio.separate_tracks = false;
-        update_replay_options(&mut options, &RecorderCommand::SetAudioSources(audio.clone()));
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetAudioSources(audio.clone()),
+        );
         assert!(!options.recording.audio.separate_tracks);
         assert_eq!(options.recording.audio.sources, audio.sources);
         // A gain change later keeps the toggle.
