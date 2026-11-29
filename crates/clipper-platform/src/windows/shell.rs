@@ -12,9 +12,11 @@
 use std::io::{Error, ErrorKind, Result};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IBindCtx,
@@ -22,11 +24,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE,
-    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
-    SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+    FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
+use windows::core::{HRESULT, PCWSTR, Ref, w};
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
@@ -143,7 +146,9 @@ fn execute_reveal(path: &Path) -> Result<()> {
 
 /// Moves a file to the Windows Recycle Bin.
 ///
-/// This does not fall back to permanent deletion if the shell operation fails.
+/// Never deletes permanently: where the file cannot be recycled (network
+/// paths, a disabled Recycle Bin, a file too large for it) it is kept and
+/// `ErrorKind::Unsupported` is returned.
 /// Initializes an STA for the shell call; an existing incompatible apartment is
 /// returned as an error. Call from an STA worker if the caller is MTA or must
 /// remain responsive.
@@ -182,11 +187,23 @@ pub fn recycle_file(path: &Path) -> Result<()> {
     .map_err(Error::other)?;
     // SAFETY: all IFileOperation calls are made on the same STA that created it.
     unsafe { operation.SetOperationFlags(recycle_operation_flags()) }.map_err(Error::other)?;
-    // SAFETY: `item` is a live shell item; this queues a single-item deletion.
-    unsafe { operation.DeleteItem(&item, None::<&IFileOperationProgressSink>) }
-        .map_err(Error::other)?;
+    let refused = Arc::new(AtomicBool::new(false));
+    let sink: IFileOperationProgressSink = RecycleOnly {
+        refused: Arc::clone(&refused),
+    }
+    .into();
+    // SAFETY: `item` and `sink` are live; this queues a single-item deletion.
+    unsafe { operation.DeleteItem(&item, &sink) }.map_err(Error::other)?;
     // SAFETY: the operation remains live and is called on its creating STA.
-    unsafe { operation.PerformOperations() }.map_err(Error::other)?;
+    let performed = unsafe { operation.PerformOperations() };
+    // Checked first: the refusal also surfaces as an error or an abort below.
+    if refused.load(Ordering::Acquire) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "the Recycle Bin is not available for this file, so it was kept",
+        ));
+    }
+    performed.map_err(Error::other)?;
     // SAFETY: the operation remains live and is called on its creating STA.
     if unsafe { operation.GetAnyOperationsAborted() }
         .map_err(Error::other)?
@@ -202,6 +219,45 @@ pub fn recycle_file(path: &Path) -> Result<()> {
 
 fn recycle_operation_flags() -> FILEOPERATION_FLAGS {
     FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_EARLYFAILURE | FOFX_RECYCLEONDELETE
+}
+
+/// Whether the shell will recycle the item of a `PreDeleteItem` call. Without
+/// this flag it deletes permanently, despite `FOFX_RECYCLEONDELETE`.
+fn will_recycle(transfer_flags: u32) -> bool {
+    transfer_flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0
+}
+
+/// Vetoes every deletion that would bypass the Recycle Bin.
+#[windows_core::implement(IFileOperationProgressSink)]
+struct RecycleOnly {
+    refused: Arc<AtomicBool>,
+}
+
+#[rustfmt::skip]
+impl IFileOperationProgressSink_Impl for RecycleOnly_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> windows::core::Result<()> {
+        if will_recycle(flags) {
+            return Ok(());
+        }
+        self.refused.store(true, Ordering::Release);
+        Err(E_ABORT.into())
+    }
+
+    fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
+    fn PreRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PostDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>, _: HRESULT, _: Ref<'_, IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+    fn PostNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<'_, IShellItem>) -> windows::core::Result<()> { Ok(()) }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+    fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
 }
 
 struct StaApartment {
@@ -270,6 +326,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_delete_flagged_for_recycling_is_allowed() {
+        let recycle = TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32;
+        assert!(will_recycle(recycle));
+        assert!(will_recycle(recycle | 1));
+        assert!(!will_recycle(0));
+        assert!(!will_recycle(!recycle));
+    }
+
+    #[test]
     #[ignore = "moves a disposable file into the Windows Recycle Bin"]
     fn recycle_disposable_mp4_out_of_its_source_path() {
         let suffix = std::time::SystemTime::now()
@@ -290,6 +355,28 @@ mod tests {
 
         result.unwrap();
         assert!(!source_remains, "recycled file remains at its source path");
+    }
+
+    /// A network path has no Recycle Bin: the shell would silently delete the
+    /// file for good (and report success).
+    #[test]
+    #[ignore = "needs the local administrative share of the temp drive"]
+    fn recycle_keeps_a_file_that_has_no_recycle_bin() {
+        let path = std::env::temp_dir().join(format!(
+            "clipper-platform-recycle-unc-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"temporary recycle test file").unwrap();
+        let text = path.to_string_lossy().replace('/', "\\");
+        let unc = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        assert!(unc.exists(), "{} is not reachable", unc.display());
+
+        let result = recycle_file(&unc);
+        let kept = path.exists();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(kept, "permanently deleted; result: {result:?}");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Unsupported);
     }
 }
 

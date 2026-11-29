@@ -786,6 +786,7 @@ dependencies = [
  "clipper-core",
  "log",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
