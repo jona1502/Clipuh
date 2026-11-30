@@ -28,9 +28,8 @@ pub fn launch_command(executable: &Path) -> String {
     format!("\"{}\"", executable.display())
 }
 
-/// Whether the `Run` entry exists and starts `executable` (a stale entry for a
-/// moved executable counts as off).
-pub fn is_enabled(executable: &Path) -> Result<bool> {
+/// The command stored in the `Run` entry, if there is one.
+fn stored_command() -> Result<Option<String>> {
     let mut buffer = [0u16; 2048];
     let mut size = std::mem::size_of_val(&buffer) as u32;
     // SAFETY: `buffer` is writable for `size` bytes and both strings are static
@@ -47,12 +46,36 @@ pub fn is_enabled(executable: &Path) -> Result<bool> {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
+        return Ok(None);
     }
     check(status)?;
     let chars = (size as usize / 2).saturating_sub(1);
-    let stored = String::from_utf16_lossy(&buffer[..chars]);
-    Ok(stored.eq_ignore_ascii_case(&launch_command(executable)))
+    Ok(Some(String::from_utf16_lossy(&buffer[..chars])))
+}
+
+/// Whether the `Run` entry exists and starts `executable` (a stale entry for a
+/// moved executable counts as off).
+pub fn is_enabled(executable: &Path) -> Result<bool> {
+    let command = launch_command(executable);
+    Ok(stored_command()?.is_some_and(|stored| stored.eq_ignore_ascii_case(&command)))
+}
+
+/// Points an existing `Run` entry (of an older installation) at `executable`.
+/// Never adds one: launching at sign-in stays the user's choice.
+pub fn adopt(executable: &Path) -> Result<()> {
+    if stored_command()?.is_some() {
+        set_enabled(executable, true)?;
+    }
+    Ok(())
+}
+
+/// Removes the `Run` entry if it starts `executable`; another installation's
+/// entry is kept.
+pub fn release(executable: &Path) -> Result<()> {
+    if is_enabled(executable)? {
+        set_enabled(executable, false)?;
+    }
+    Ok(())
 }
 
 /// Adds or removes the `Run` entry for `executable`.

@@ -13,7 +13,8 @@ there is exactly one number to change. Everything else derives it at build time 
 | Startup log line and debug-log export | `env!("CARGO_PKG_VERSION")` in `clipper-app` / `clipper-ui` |
 | Release workflow (separate PR) | `cargo metadata` version of `clipper-app`, compared with the tag |
 | Windows `VERSIONINFO` resource (P0.4, not implemented) | should be generated in `crates/clipper-app/build.rs` from `CARGO_PKG_VERSION_*` |
-| Installer / updater (Velopack, not implemented) | should take the version from the same `cargo metadata` value as the release workflow, e.g. `vpk pack --packVersion <version>` |
+| Installer and update package (Velopack) | `package-velopack.ps1` gets the version that the release workflow checked |
+| Updater | the installed package's version; `CARGO_PKG_VERSION` decides whether prereleases are offered |
 
 Do not add version constants anywhere else. `website/package.json` has its own npm version for
 the website and is not the app version.
@@ -56,8 +57,10 @@ at a commit on `main` whose `Cargo.toml` has exactly that version.
    release workflow; merging PRs never releases.
 8. **Watch** the release workflow run: tag/version validation, checks, Windows build,
    publication.
-9. **Check the artifacts** on the GitHub Release: download the ZIP, verify the SHA-256,
-   unzip and start `clipuh.exe` on a clean machine, check the version shown in the sidebar.
+9. **Check the artifacts** on the GitHub Release: download the setup and the ZIP, verify the
+   SHA-256 of both, install or unzip and start clipuh on a clean machine, and check the
+   version shown in the sidebar. Also update an installed copy of the previous version (see
+   [release.md](release.md#testing-updates)).
 
 ### The existing 0.1.0 prerelease
 

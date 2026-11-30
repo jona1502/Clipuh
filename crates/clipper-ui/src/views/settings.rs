@@ -24,6 +24,7 @@ use gpui::{
     px, relative,
 };
 
+use super::updates::{UpdateAction, UpdateState};
 use super::{
     CaptureMenu, ClipperWindow, Confirm, Dismiss, HOTKEY_CONTEXT, Page, SelectNext, SelectPrevious,
 };
@@ -122,6 +123,8 @@ const TAB_SOUND: isize = 55;
 const TAB_ADVANCED: isize = 58;
 /// Diagnostics controls (logging toggle, verbosity, open logs, export).
 const TAB_DIAGNOSTICS: isize = 59;
+/// Update controls (automatic check, action button) on the General card.
+const TAB_UPDATES: isize = 64;
 
 // Tab ranges must not overlap: nav, 7 dropdowns, audio pair, notify toggles.
 const _: () = {
@@ -132,7 +135,11 @@ const _: () = {
     assert!(TAB_SOUND + 3 <= TAB_ADVANCED);
     assert!(TAB_ACCENT_SWATCH + ACCENT_PRESETS.len() as isize <= TAB_ACCENT_INPUT);
     assert!(TAB_ADVANCED < TAB_DIAGNOSTICS);
+    assert!(TAB_DIAGNOSTICS + 5 <= TAB_UPDATES);
 };
+
+/// Index of "General" in [`SECTIONS`]; its card holds the update controls.
+pub(super) const GENERAL_SECTION: usize = 6;
 
 /// The section list, in page order: (glyph, name, subtitle).
 pub(super) const SECTIONS: [(Icon, &str, &str); 8] = [
@@ -158,7 +165,11 @@ pub(super) const SECTIONS: [(Icon, &str, &str); 8] = [
         "Appearance",
         "Customize the look and feel of clipuh.",
     ),
-    (Icon::Settings, "General", "Startup and notifications."),
+    (
+        Icon::Settings,
+        "General",
+        "Startup, notifications and updates.",
+    ),
     (
         Icon::Settings,
         "Advanced",
@@ -1092,7 +1103,7 @@ impl ClipperWindow {
     }
 
     /// Shows only category `index`; the content starts at its top.
-    fn select_section(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_section(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= SECTIONS.len() {
             return;
         }
@@ -1891,7 +1902,8 @@ impl ClipperWindow {
             |this, on, cx| this.sync_startup(Some(on), cx),
         );
         let sound_controls = self.notification_sound_controls(t, window, cx);
-        card(t, 6)
+        let updates = self.updates_section(t, window, cx);
+        card(t, GENERAL_SECTION)
             .child(startup)
             .children(self.startup_error.clone().map(|error| error_note(t, error)))
             .child(div().h(px(1.)).bg(t.colors.border))
@@ -1946,6 +1958,89 @@ impl ClipperWindow {
                 window,
                 cx,
             ))
+            .child(div().h(px(1.)).bg(t.colors.border))
+            .child(updates)
+    }
+
+    /// Version, update status and the next update step.
+    fn updates_section(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let updates = &self.updates;
+        let supported = updates.supported();
+        let status = updates.status();
+        let failed = matches!(updates.state, UpdateState::Failed(_));
+        let action = updates.action();
+        let automatic = checkbox(
+            t,
+            "settings-update-check",
+            "Check for updates automatically",
+            Some("Asks GitHub for new versions. Downloads and installs only when you choose to."),
+            self.config.app.check_for_updates,
+            supported,
+            TAB_UPDATES,
+            window,
+            cx,
+            |this, on, cx| {
+                this.config.app.check_for_updates = on;
+                this.persist_config(cx);
+            },
+        );
+        let button = action.map(|action| {
+            activatable(
+                button(
+                    t,
+                    "settings-update-action",
+                    action.label(),
+                    ButtonVariant::Secondary,
+                    None,
+                    true,
+                ),
+                t,
+                TAB_UPDATES + 1,
+                window,
+                cx,
+                |this, _, cx| this.run_update_action(cx),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Updates"),
+            )
+            .child(row(
+                t,
+                "Installed Version",
+                field(t, super::version_label()),
+            ))
+            .child(automatic)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .children(button)
+                    .child(if failed {
+                        error_note(t, status)
+                    } else {
+                        note(t, status)
+                    }),
+            )
+            .when(action == Some(UpdateAction::Restart), |this| {
+                this.child(note(
+                    t,
+                    "Restarting clears the current Instant Replay buffer. Save a clip first if you need it.",
+                ))
+            })
+            .children(
+                updates
+                    .notice
+                    .clone()
+                    .map(|reason| error_note(t, reason)),
+            )
     }
 
     fn settings_advanced_card(

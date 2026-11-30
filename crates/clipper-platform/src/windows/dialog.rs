@@ -3,7 +3,8 @@
 //! these are the only way such errors reach the user.
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MessageBoxW,
+    IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MB_YESNO,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
 };
 use windows::core::HSTRING;
 
@@ -14,23 +15,24 @@ use windows::core::HSTRING;
 /// or unwinding (the UI thread in a panic) `MessageBoxW` returns at once
 /// without showing anything.
 pub fn show_error(title: &str, text: &str) {
+    show(title, text, MB_OK | MB_ICONERROR);
+}
+
+/// Asks a yes/no question and waits for the answer. `false` if it could not
+/// be shown. Runs on its own thread like [`show_error`].
+pub fn confirm(title: &str, text: &str) -> bool {
+    show(title, text, MB_YESNO | MB_ICONQUESTION) == Some(IDYES)
+}
+
+fn show(title: &str, text: &str, style: MESSAGEBOX_STYLE) -> Option<MESSAGEBOX_RESULT> {
     let title = HSTRING::from(title);
     let text = HSTRING::from(text);
     let shown = std::thread::Builder::new()
-        .name("clipuh-error-box".into())
+        .name("clipuh-message-box".into())
         .spawn(move || {
             // SAFETY: both strings are valid NUL-terminated UTF-16 for the
             // call; no owner window.
-            unsafe {
-                MessageBoxW(
-                    None,
-                    &text,
-                    &title,
-                    MB_OK | MB_ICONERROR | MB_TASKMODAL | MB_SETFOREGROUND,
-                );
-            }
+            unsafe { MessageBoxW(None, &text, &title, style | MB_TASKMODAL | MB_SETFOREGROUND) }
         });
-    if let Ok(shown) = shown {
-        let _ = shown.join();
-    }
+    shown.ok()?.join().ok()
 }

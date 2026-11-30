@@ -747,6 +747,10 @@ impl ClipLibrary {
         })
         .detach();
     }
+    /// Clips are being renamed or deleted.
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy
+    }
     fn confirm_delete(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;

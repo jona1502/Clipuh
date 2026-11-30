@@ -23,6 +23,7 @@ clipper-recorder.workspace = true
 [target.'cfg(windows)'.dependencies]
 async-channel.workspace = true
 clipper-platform.workspace = true
+clipper-update.workspace = true
 gpui.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]

@@ -870,6 +870,9 @@ pub struct AppSettings {
     pub tray_icon: bool,
     /// Whether closing the window should minimize to the tray when supported.
     pub minimize_to_tray: bool,
+    /// Look for new versions in the background. Nothing is downloaded or
+    /// installed without the user asking for it.
+    pub check_for_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -881,6 +884,7 @@ impl Default for AppSettings {
             start_on_login: false,
             tray_icon: true,
             minimize_to_tray: true,
+            check_for_updates: true,
         }
     }
 }
