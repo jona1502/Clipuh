@@ -4,7 +4,7 @@
 
 clipuh has **no project license yet**. There is no `LICENSE` file, no `license` field in any
 `Cargo.toml`, and no recorded licensing decision in the repository. The GitHub repository is
-private. Without a license, all rights are reserved by the copyright holder(s): nobody else
+public. Without a license, all rights are reserved by the copyright holder(s): nobody else
 may copy, modify or redistribute the source code or binaries, beyond what GitHub's terms allow
 for viewing a repository they have been given access to.
 
@@ -58,21 +58,22 @@ review and an `about.toml` change.
 
 ### Inventory (Cargo.lock at the time of writing)
 
-406 third-party crates. Where a crate offers a choice (`MIT OR Apache-2.0`), the first
+435 third-party crates. Where a crate offers a choice (`MIT OR Apache-2.0`), the first
 accepted license in `about.toml` order is used, normally MIT.
 
 | License used | Crates | Main obligations for binary distribution |
 | --- | ---: | --- |
-| MIT | 357 | Include copyright notice and license text |
+| MIT | 384 | Include copyright notice and license text |
 | ISC | 23 | Include copyright notice and permission notice |
-| Apache-2.0 | 22 | Include license text; keep NOTICE files (none of the crates ships one) |
+| Apache-2.0 | 23 | Include license text; keep NOTICE files (none of the crates ships one) |
 | Unicode-3.0 | 20 | Include copyright and permission notice (ICU data crates) |
 | BSD-3-Clause | 10 | Include copyright notice, conditions and disclaimer; no endorsement |
 | BSD-2-Clause | 5 | Include copyright notice, conditions and disclaimer |
 | Zlib | 5 | Keep notices in source; attribution in binaries appreciated, not required |
+| CDLA-Permissive-2.0 | 1 | `webpki-roots`: include the license text, see below |
 | MPL-2.0 | 1 | `option-ext` 0.2.0, see below |
 
-Counts add up to more than 406 because some crates are licensed under several licenses at
+Counts add up to more than 435 because some crates are licensed under several licenses at
 once (for example `ring`: Apache-2.0 AND ISC).
 
 Notable components: GPUI 0.2.2 and its `gpui_*` crates (Apache-2.0, Zed Industries), the
@@ -85,6 +86,11 @@ recipients are told where the MPL-covered source is available. `THIRD_PARTY_NOTI
 includes the license and the repository link (<https://github.com/soc/option-ext>); the
 source is also published on crates.io. If the crate is ever modified, the modified files must
 be made available under MPL-2.0.
+
+**CDLA-Permissive-2.0 (`webpki-roots`, via `velopack` → `ureq`):** Mozilla's root certificates,
+which the updater needs for HTTPS. The license is made for data, is permissive and only asks
+for its text to be passed on, which `THIRD_PARTY_NOTICES.md` does. `about.toml` accepts it for
+this crate only, so another crate under it still needs its own review.
 
 ### Known gaps
 

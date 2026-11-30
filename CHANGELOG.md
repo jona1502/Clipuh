@@ -8,6 +8,13 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+### Added
+
+- Updates: clipuh looks for new versions (can be turned off) and downloads and installs
+  one when you choose to. It does not restart while it is recording, saving or exporting.
+  If clipuh cannot start, it offers a newer version. Needs the new setup; the portable ZIP
+  does not update itself. Uninstall a 0.1.1 that was installed with its setup first.
+
 ### Fixed
 
 - Desktop Audio keeps recording when two or more applications are recorded as

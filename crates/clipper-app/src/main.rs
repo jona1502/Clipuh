@@ -11,6 +11,13 @@ actions!(clipper_app, [Quit]);
 
 #[cfg(windows)]
 fn main() {
+    // First of all: during an installation or removal Velopack starts
+    // clipuh.exe only to run these hooks, which then end the process. They
+    // must not wait for the single-instance lock or open a window.
+    clipper_update::run_startup_hooks(
+        || update_autostart(clipper_platform::windows::startup::adopt),
+        || update_autostart(clipper_platform::windows::startup::release),
+    );
     if let Err(error) = run() {
         // Release builds have no console: the box is what the user sees.
         eprintln!("clipuh could not start: {error}");
@@ -24,7 +31,48 @@ fn main() {
             ));
         }
         clipper_platform::windows::dialog::show_error("clipuh", &text);
+        offer_update_after_failed_start();
         std::process::exit(1);
+    }
+}
+
+/// Best effort: a failure must not fail the installation or removal.
+#[cfg(windows)]
+fn update_autostart(change: fn(&std::path::Path) -> std::io::Result<()>) {
+    if let Ok(executable) = std::env::current_exe() {
+        let _ = change(&executable);
+    }
+}
+
+/// A version that cannot start (for example because of a settings file it
+/// rejects) never shows the update controls, so a fixed version is offered
+/// here. Does nothing if this installation cannot update itself.
+#[cfg(windows)]
+fn offer_update_after_failed_start() {
+    use clipper_platform::windows::dialog;
+
+    let Some(updater) = clipper_update::Updater::detect() else {
+        return;
+    };
+    let ask = |version: &str| {
+        dialog::confirm(
+            "clipuh",
+            &format!("clipuh {version} is available and may fix this problem.\n\nInstall it now?"),
+        )
+    };
+    let installed = match updater.check() {
+        Ok(Some(update)) if ask(update.version()) => updater
+            .download(&update, |_| {})
+            .and_then(|ready| ready.install_after_exit()),
+        Ok(Some(_)) => Ok(()),
+        // Offline, or the newest version is already downloaded.
+        Ok(None) | Err(_) => match updater.downloaded() {
+            Some(ready) if ask(ready.version()) => ready.install_after_exit(),
+            _ => Ok(()),
+        },
+    };
+    if let Err(error) = installed {
+        dialog::show_error("clipuh", &format!("The update failed:\n\n{error}"));
     }
 }
 
@@ -167,6 +215,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 }
             });
+    let updater = clipper_update::Updater::detect();
+    let install_on_exit = clipper_update::InstallOnExit::default();
+    let install_request = install_on_exit.clone();
     let window_opened = Rc::new(Cell::new(false));
     let window_opened_in_callback = Rc::clone(&window_opened);
 
@@ -203,7 +254,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             |window, cx| {
                 cx.new(|cx| {
-                    ClipperWindow::new(
+                    let mut view = ClipperWindow::new(
                         handle.clone(),
                         hotkeys.clone(),
                         hotkey_failures.clone(),
@@ -211,7 +262,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         config.clone(),
                         window,
                         cx,
-                    )
+                    );
+                    view.start_updates(updater.clone(), install_request.clone(), cx);
+                    view
                 })
             },
         );
@@ -249,10 +302,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(hotkey);
     drop(recorder);
 
+    // Only now: Velopack's updater waits just 60 seconds for this process,
+    // and finalizing a recording above may take long.
+    let update_error = install_on_exit.take().and_then(|update| {
+        log::info!("installing version {}", update.version());
+        update.install_after_exit().err()
+    });
+    if let Some(error) = &update_error {
+        log::error!("the update could not be started: {error}");
+    }
+
     log::info!("clipuh shut down");
     clipper_diagnostics::shutdown();
     // Released last: a new start may begin only once this one is gone.
     drop(instance_lock);
+
+    if let Some(error) = update_error {
+        clipper_platform::windows::dialog::show_error(
+            "clipuh",
+            &format!(
+                "The update could not be installed:\n\n{error}\n\nStart clipuh again to keep using the current version."
+            ),
+        );
+    }
 
     if !window_opened.get() {
         return Err(std::io::Error::other("GPUI could not open the main window").into());

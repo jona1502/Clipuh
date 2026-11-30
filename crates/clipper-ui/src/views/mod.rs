@@ -8,6 +8,7 @@ mod recent_card;
 mod settings;
 mod source_card;
 mod storage_card;
+mod updates;
 
 use clipper_core::hotkey::Hotkey;
 use clipper_core::recording::{RecorderCommand, RecorderEvent, RecorderHandle};
@@ -334,6 +335,7 @@ pub struct ClipperWindow {
     diagnostics_exporting: bool,
     notification_sound_importing: bool,
     notification_sound_notice: Option<String>,
+    updates: updates::Updates,
 }
 
 impl ClipperWindow {
@@ -631,6 +633,7 @@ impl ClipperWindow {
             diagnostics_exporting: false,
             notification_sound_importing: false,
             notification_sound_notice: None,
+            updates: Default::default(),
         };
         this.storage_projection_cache.refresh(&this.config);
         this.refresh_storage(cx);
@@ -673,6 +676,18 @@ impl ClipperWindow {
             }
         })
         .detach();
+    }
+
+    /// Saves pending settings changes before returning, for a quit that must
+    /// not lose them. An unchanged settings file is not rewritten.
+    fn save_config_now(&mut self) -> Result<(), String> {
+        let persistence = &self.config_persistence;
+        if !persistence.any_requested() && !self.audio_gain_dirty && !self.audio_gate_dirty {
+            return Ok(());
+        }
+        persistence.save(persistence.request(), || {
+            self.config.save().map_err(|error| error.to_string())
+        })
     }
 
     /// Queues a command; a full or closed queue surfaces as an error banner.
@@ -979,7 +994,21 @@ impl ClipperWindow {
                             .text_xs()
                             .text_color(t.colors.text_muted)
                             .child(version_label()),
-                    ),
+                    )
+                    .children(self.updates.state.offered_version().map(|version| {
+                        div()
+                            .id("sidebar-update")
+                            .flex_none()
+                            .mt(px(4.))
+                            .text_xs()
+                            .text_color(t.colors.accent)
+                            .cursor_pointer()
+                            .tooltip(tooltip(format!("clipuh {version} is available")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_updates(window, cx)),
+                            )
+                            .child("Update")
+                    })),
             )
             // Navigation scrolls when expanded categories do not fit; logo and
             // storage stay visible.

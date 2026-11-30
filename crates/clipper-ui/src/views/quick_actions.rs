@@ -403,6 +403,7 @@ impl ClipperWindow {
         match action {
             ToastAction::OpenClip(path) => self.open_clip_path(&path, window, cx),
             ToastAction::OpenSettings => self.navigate(Page::Settings, window, cx),
+            ToastAction::ViewUpdate => self.open_updates(window, cx),
         }
     }
 

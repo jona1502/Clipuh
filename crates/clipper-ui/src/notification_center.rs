@@ -44,6 +44,7 @@ pub(crate) enum Category {
 pub(crate) enum ToastAction {
     OpenClip(PathBuf),
     OpenSettings,
+    ViewUpdate,
 }
 
 impl ToastAction {
@@ -51,6 +52,7 @@ impl ToastAction {
         match self {
             Self::OpenClip(_) => "Open Clip",
             Self::OpenSettings => "Settings",
+            Self::ViewUpdate => "View Update",
         }
     }
 }

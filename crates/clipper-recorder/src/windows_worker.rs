@@ -788,7 +788,10 @@ impl Worker<'_> {
         });
         let names = self.clip_names.clone();
         let reserved = name.clone();
+        // Dropped with `done`: after it ran, or unrun when the job is rejected.
+        let in_flight = self.endpoint.begin_save();
         let done = Box::new(move |result: Result<SavedClip, ReplayError>| {
+            let _in_flight = in_flight;
             // Runs on the export thread, only after export_clip returned:
             // the file is finalized and renamed on Ok.
             let event = match result {

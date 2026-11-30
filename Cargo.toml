@@ -20,6 +20,7 @@ clipper-audio = { path = "crates/clipper-audio" }
 clipper-replay = { path = "crates/clipper-replay" }
 clipper-media = { path = "crates/clipper-media" }
 clipper-diagnostics = { path = "crates/clipper-diagnostics" }
+clipper-update = { path = "crates/clipper-update" }
 # Same versions GPUI already pulls in, so no duplicate compilation.
 async-channel = "2.5"
 image = { version = "0.25", default-features = false }

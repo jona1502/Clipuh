@@ -1,0 +1,428 @@
+//! App updates: background checks, the download, and the restart into the new
+//! version. Only the check runs on its own (and can be turned off); download
+//! and restart are always the user's click. The restart is refused while it
+//! would interrupt work, see [`restart_blocker`].
+
+use std::time::Duration;
+
+use clipper_diagnostics::log;
+use clipper_update::{AvailableUpdate, InstallOnExit, ReadyUpdate, Updater};
+use gpui::prelude::*;
+use gpui::{Context, SharedString, Task, Window};
+
+use super::{ClipperWindow, Page, settings};
+use crate::notification_center::{Category, Notice, Severity, ToastAction};
+use crate::state::{Phase, ReplayPhase};
+
+/// Leaves startup (and the replay autostart) alone before the first check.
+const FIRST_CHECK: Duration = Duration::from_secs(20);
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Default)]
+pub(super) enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(AvailableUpdate),
+    Downloading {
+        version: String,
+        percent: u8,
+    },
+    Ready(ReadyUpdate),
+    Failed(String),
+}
+
+impl UpdateState {
+    /// A check would not replace an offer or interrupt a running step.
+    fn can_check(&self) -> bool {
+        matches!(self, Self::Idle | Self::UpToDate | Self::Failed(_))
+    }
+
+    /// The version waiting for the user, for the hint in the sidebar.
+    pub(super) fn offered_version(&self) -> Option<&str> {
+        match self {
+            Self::Available(update) => Some(update.version()),
+            Self::Ready(update) => Some(update.version()),
+            _ => None,
+        }
+    }
+}
+
+/// The next step the user can start, shown as the button in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpdateAction {
+    Check,
+    Download,
+    Restart,
+}
+
+impl UpdateAction {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Check => "Check for Updates",
+            Self::Download => "Download Update",
+            Self::Restart => "Restart and Update",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    /// `None` if this installation cannot update itself.
+    updater: Option<Updater>,
+    install: InstallOnExit,
+    pub(super) state: UpdateState,
+    /// Why the last "Restart and Update" was refused.
+    pub(super) notice: Option<SharedString>,
+    _background: Option<Task<()>>,
+}
+
+impl Updates {
+    pub(super) fn supported(&self) -> bool {
+        self.updater.is_some()
+    }
+
+    pub(super) fn action(&self) -> Option<UpdateAction> {
+        self.updater.as_ref()?;
+        match &self.state {
+            UpdateState::Available(_) => Some(UpdateAction::Download),
+            UpdateState::Ready(_) => Some(UpdateAction::Restart),
+            state if state.can_check() => Some(UpdateAction::Check),
+            _ => None,
+        }
+    }
+
+    pub(super) fn status(&self) -> SharedString {
+        if !self.supported() {
+            return "Updates need the clipuh installer. This copy does not update itself.".into();
+        }
+        match &self.state {
+            UpdateState::Idle => "Not checked yet".into(),
+            UpdateState::Checking => "Checking…".into(),
+            UpdateState::UpToDate => "clipuh is up to date".into(),
+            UpdateState::Available(update) => {
+                format!("Version {} is available", update.version()).into()
+            }
+            UpdateState::Downloading { version, percent } => {
+                format!("Downloading version {version}… {percent}%").into()
+            }
+            UpdateState::Ready(update) => {
+                format!("Version {} is ready to install", update.version()).into()
+            }
+            UpdateState::Failed(message) => message.clone().into(),
+        }
+    }
+}
+
+/// What a restart would interrupt.
+#[derive(Clone, Copy, Debug, Default)]
+struct Activity {
+    recording: bool,
+    replay_changing: bool,
+    saving_clips: bool,
+    exporting_clip: bool,
+    changing_library: bool,
+    audio_test: bool,
+    other_file: bool,
+}
+
+/// Why clipuh must not restart now, in plain words; `None` when it may.
+/// A running Instant Replay does not count: it is usually always on. The
+/// Settings page says that its buffer is cleared.
+fn restart_blocker(activity: &Activity) -> Option<&'static str> {
+    let reasons = [
+        (
+            activity.recording,
+            "A recording is running. Stop it first, then update.",
+        ),
+        (
+            activity.saving_clips,
+            "A clip is being saved. Try again when it is done.",
+        ),
+        (
+            activity.exporting_clip,
+            "The editor is exporting a clip. Try again when it is done.",
+        ),
+        (
+            activity.replay_changing,
+            "Instant Replay is starting or stopping. Try again in a moment.",
+        ),
+        (
+            activity.changing_library,
+            "Clips are being renamed or deleted. Try again when it is done.",
+        ),
+        (
+            activity.audio_test,
+            "The audio test is running. Stop it first, then update.",
+        ),
+        (
+            activity.other_file,
+            "A file is still being written. Try again when it is done.",
+        ),
+    ];
+    reasons
+        .into_iter()
+        .find_map(|(active, reason)| active.then_some(reason))
+}
+
+impl ClipperWindow {
+    /// Connects the updater and starts the background checks. `install`
+    /// carries the chosen update to the end of `main`.
+    pub fn start_updates(
+        &mut self,
+        updater: Option<Updater>,
+        install: InstallOnExit,
+        cx: &mut Context<Self>,
+    ) {
+        self.updates.install = install;
+        let Some(updater) = updater else {
+            return;
+        };
+        self.updates.updater = Some(updater.clone());
+        self.updates._background = Some(cx.spawn(async move |this, cx| {
+            let downloaded = cx
+                .background_spawn(async move { updater.downloaded() })
+                .await;
+            let restored = this.update(cx, |this, cx| {
+                if let Some(update) = downloaded
+                    && this.updates.state.can_check()
+                {
+                    this.updates.state = UpdateState::Ready(update);
+                    cx.notify();
+                }
+            });
+            if restored.is_err() {
+                return;
+            }
+            let mut wait = FIRST_CHECK;
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = CHECK_INTERVAL;
+                let alive = this.update(cx, |this, cx| {
+                    if this.config.app.check_for_updates {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Runs the step the Settings button currently offers.
+    pub(super) fn run_update_action(&mut self, cx: &mut Context<Self>) {
+        match self.updates.action() {
+            Some(UpdateAction::Check) => self.check_for_updates(true, cx),
+            Some(UpdateAction::Download) => self.download_update(cx),
+            Some(UpdateAction::Restart) => self.restart_into_update(cx),
+            None => {}
+        }
+    }
+
+    /// `manual`: the user asked, so a failure is shown. A failed background
+    /// check (often just no connection) is only logged.
+    fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(updater) = self.updates.updater.clone() else {
+            return;
+        };
+        if !self.updates.state.can_check() {
+            return;
+        }
+        self.updates.state = UpdateState::Checking;
+        self.updates.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { updater.check() }).await;
+            this.update(cx, |this, cx| {
+                this.updates.state = match result {
+                    Ok(None) => UpdateState::UpToDate,
+                    Ok(Some(update)) => {
+                        log::info!("updates: version {} is available", update.version());
+                        if !manual {
+                            this.announce_update(update.version(), cx);
+                        }
+                        UpdateState::Available(update)
+                    }
+                    Err(error) => {
+                        log::warn!("updates: check failed: {error}");
+                        if manual {
+                            UpdateState::Failed(format!("Could not check for updates: {error}"))
+                        } else {
+                            UpdateState::Idle
+                        }
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn announce_update(&mut self, version: &str, cx: &mut Context<Self>) {
+        let notice = Notice::new(
+            "update-available",
+            Category::Action,
+            Severity::Info,
+            "Update available",
+            format!("clipuh {version} can be downloaded in Settings."),
+        )
+        .action(ToastAction::ViewUpdate)
+        .silent();
+        self.notify_user(notice, cx);
+    }
+
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let (Some(updater), UpdateState::Available(update)) =
+            (self.updates.updater.clone(), self.updates.state.clone())
+        else {
+            return;
+        };
+        let version = update.version().to_owned();
+        log::info!("updates: downloading version {version}");
+        self.updates.state = UpdateState::Downloading {
+            version,
+            percent: 0,
+        };
+        cx.notify();
+        let (progress, percentages) = async_channel::bounded(4);
+        let download = cx.background_spawn(async move {
+            updater.download(&update, move |percent| {
+                // Dropped when the UI is behind; the next value catches up.
+                let _ = progress.try_send(percent);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // Ends when the download drops its sender.
+            while let Ok(value) = percentages.recv().await {
+                let shown = this.update(cx, |this, cx| {
+                    if let UpdateState::Downloading { percent, .. } = &mut this.updates.state {
+                        *percent = value;
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
+            let result = download.await;
+            this.update(cx, |this, cx| {
+                this.updates.state = match result {
+                    Ok(update) => {
+                        log::info!("updates: version {} is ready", update.version());
+                        UpdateState::Ready(update)
+                    }
+                    Err(error) => {
+                        log::error!("updates: download failed: {error}");
+                        UpdateState::Failed(format!("Could not download the update: {error}"))
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn activity(&self, cx: &Context<Self>) -> Activity {
+        Activity {
+            recording: self.recording.phase != Phase::Idle,
+            replay_changing: matches!(
+                self.recording.replay.phase,
+                ReplayPhase::Starting | ReplayPhase::Stopping
+            ),
+            saving_clips: self.handle.saves_in_flight() > 0,
+            exporting_clip: self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.read(cx).is_exporting()),
+            changing_library: self.library.read(cx).is_busy(),
+            audio_test: self.audio_testing,
+            other_file: self.diagnostics_exporting || self.notification_sound_importing,
+        }
+    }
+
+    /// Quits through the normal shutdown, which finishes everything before
+    /// `main` starts the installation.
+    fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Ready(update) = self.updates.state.clone() else {
+            return;
+        };
+        cx.notify();
+        if let Some(reason) = restart_blocker(&self.activity(cx)) {
+            self.updates.notice = Some(reason.into());
+            return;
+        }
+        // Settings are saved in the background, which quitting could cut off.
+        if let Err(error) = self.save_config_now() {
+            log::error!("updates: settings could not be saved: {error}");
+            self.updates.notice =
+                Some(format!("Not updated: the settings could not be saved: {error}").into());
+            return;
+        }
+        self.updates.notice = None;
+        log::info!("updates: restarting into version {}", update.version());
+        self.updates.install.request(update);
+        cx.quit();
+    }
+
+    /// Opens the Settings category with the update controls.
+    pub(super) fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Page::Settings, window, cx);
+        self.select_section(settings::GENERAL_SECTION, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_app_may_restart() {
+        assert_eq!(restart_blocker(&Activity::default()), None);
+    }
+
+    #[test]
+    fn every_activity_blocks_the_restart() {
+        let set: [fn(&mut Activity); 7] = [
+            |a| a.recording = true,
+            |a| a.replay_changing = true,
+            |a| a.saving_clips = true,
+            |a| a.exporting_clip = true,
+            |a| a.changing_library = true,
+            |a| a.audio_test = true,
+            |a| a.other_file = true,
+        ];
+        let mut reasons = std::collections::HashSet::new();
+        for set in set {
+            let mut activity = Activity::default();
+            set(&mut activity);
+            reasons.insert(restart_blocker(&activity).expect("must block"));
+        }
+        assert_eq!(reasons.len(), set.len());
+    }
+
+    #[test]
+    fn a_check_never_interrupts_a_running_step() {
+        assert!(UpdateState::Idle.can_check());
+        assert!(UpdateState::UpToDate.can_check());
+        assert!(UpdateState::Failed("offline".into()).can_check());
+        assert!(!UpdateState::Checking.can_check());
+        let downloading = UpdateState::Downloading {
+            version: "1.0.0".into(),
+            percent: 10,
+        };
+        assert!(!downloading.can_check());
+        assert_eq!(downloading.offered_version(), None);
+    }
+
+    #[test]
+    fn unsupported_installs_offer_no_action() {
+        let updates = Updates::default();
+        assert!(!updates.supported());
+        assert_eq!(updates.action(), None);
+        assert!(updates.status().contains("installer"));
+    }
+}
