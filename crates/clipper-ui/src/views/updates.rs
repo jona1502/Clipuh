@@ -502,6 +502,11 @@ impl ClipperWindow {
         }
     }
 
+    /// Why a restart is not possible right now; `None` when it may start.
+    pub(super) fn restart_blocked(&self, cx: &Context<Self>) -> Option<&'static str> {
+        restart_blocker(&self.activity(cx))
+    }
+
     /// Quits through the normal shutdown, which finishes everything before
     /// `main` starts the installation.
     fn restart_into_update(&mut self, cx: &mut Context<Self>) {
@@ -509,7 +514,7 @@ impl ClipperWindow {
             return;
         };
         cx.notify();
-        if let Some(reason) = restart_blocker(&self.activity(cx)) {
+        if let Some(reason) = self.restart_blocked(cx) {
             self.updates.notice = Some(reason.into());
             return;
         }
