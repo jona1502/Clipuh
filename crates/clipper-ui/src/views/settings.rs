@@ -2024,10 +2024,9 @@ impl ClipperWindow {
                 None,
                 blocked.is_none(),
             );
-            // A blocked button has no click; it would only repeat the reason.
-            if blocked.is_some() {
-                return element;
-            }
+            // Dimmed while blocked, but still clickable: the block is read from
+            // state that does not notify Settings when it ends, so it may be
+            // stale. The click checks again and reports the reason.
             activatable(element, t, TAB_UPDATE_ACTION, window, cx, |this, _, cx| {
                 this.run_update_action(cx)
             })
@@ -2091,7 +2090,12 @@ impl ClipperWindow {
                 updates
                     .notice
                     .clone()
-                    .filter(|notice| blocked != Some(notice.as_ref()))
+                    // While a restart is offered, the only notice worth an error
+                    // is a failed save. Any other one is an old block reason.
+                    .filter(|notice| {
+                        action != Some(UpdateAction::Restart)
+                            || notice.starts_with("Not updated:")
+                    })
                     .map(|reason| error_note(t, reason)),
             )
     }
