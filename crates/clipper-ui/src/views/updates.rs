@@ -39,6 +39,26 @@ impl UpdateState {
         matches!(self, Self::Idle | Self::UpToDate | Self::Failed(_))
     }
 
+    /// The plain data the Settings texts and buttons are derived from.
+    fn view(&self) -> UpdateView {
+        match self {
+            Self::Idle => UpdateView::Idle,
+            Self::Checking => UpdateView::Checking,
+            Self::UpToDate => UpdateView::UpToDate,
+            Self::Available(update) => UpdateView::Available {
+                version: update.version().to_owned(),
+            },
+            Self::Downloading { version, percent } => UpdateView::Downloading {
+                version: version.clone(),
+                percent: *percent,
+            },
+            Self::Ready(update) => UpdateView::Ready {
+                version: update.version().to_owned(),
+            },
+            Self::Failed(message) => UpdateView::Failed(message.clone()),
+        }
+    }
+
     /// The version waiting for the user, for the hint in the sidebar.
     pub(super) fn offered_version(&self) -> Option<&str> {
         match self {
@@ -46,6 +66,58 @@ impl UpdateState {
             Self::Ready(update) => Some(update.version()),
             _ => None,
         }
+    }
+}
+
+/// [`UpdateState`] without the update handles, so what the user sees can be
+/// decided and tested without an updater.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateView {
+    /// This installation cannot update itself.
+    Unsupported,
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+    },
+    Downloading {
+        version: String,
+        percent: u8,
+    },
+    Ready {
+        version: String,
+    },
+    Failed(String),
+}
+
+/// The status text next to the update button.
+fn status_line(view: &UpdateView) -> String {
+    match view {
+        UpdateView::Unsupported => {
+            "Updates need the clipuh installer. This copy does not update itself.".into()
+        }
+        UpdateView::Idle => "Not checked yet".into(),
+        UpdateView::Checking => "Checking…".into(),
+        UpdateView::UpToDate => "clipuh is up to date".into(),
+        UpdateView::Available { version } => format!("Version {version} is available"),
+        UpdateView::Downloading { version, percent } => {
+            format!("Downloading version {version}… {percent}%")
+        }
+        UpdateView::Ready { version } => format!("Version {version} is ready to install"),
+        UpdateView::Failed(message) => message.clone(),
+    }
+}
+
+/// The step offered for `view`, `None` while one is running or impossible.
+fn action_for(view: &UpdateView) -> Option<UpdateAction> {
+    match view {
+        UpdateView::Available { .. } => Some(UpdateAction::Download),
+        UpdateView::Ready { .. } => Some(UpdateAction::Restart),
+        UpdateView::Idle | UpdateView::UpToDate | UpdateView::Failed(_) => {
+            Some(UpdateAction::Check)
+        }
+        UpdateView::Unsupported | UpdateView::Checking | UpdateView::Downloading { .. } => None,
     }
 }
 
@@ -83,35 +155,19 @@ impl Updates {
         self.updater.is_some()
     }
 
-    pub(super) fn action(&self) -> Option<UpdateAction> {
-        self.updater.as_ref()?;
-        match &self.state {
-            UpdateState::Available(_) => Some(UpdateAction::Download),
-            UpdateState::Ready(_) => Some(UpdateAction::Restart),
-            state if state.can_check() => Some(UpdateAction::Check),
-            _ => None,
+    fn view(&self) -> UpdateView {
+        if self.updater.is_none() {
+            return UpdateView::Unsupported;
         }
+        self.state.view()
+    }
+
+    pub(super) fn action(&self) -> Option<UpdateAction> {
+        action_for(&self.view())
     }
 
     pub(super) fn status(&self) -> SharedString {
-        if !self.supported() {
-            return "Updates need the clipuh installer. This copy does not update itself.".into();
-        }
-        match &self.state {
-            UpdateState::Idle => "Not checked yet".into(),
-            UpdateState::Checking => "Checking…".into(),
-            UpdateState::UpToDate => "clipuh is up to date".into(),
-            UpdateState::Available(update) => {
-                format!("Version {} is available", update.version()).into()
-            }
-            UpdateState::Downloading { version, percent } => {
-                format!("Downloading version {version}… {percent}%").into()
-            }
-            UpdateState::Ready(update) => {
-                format!("Version {} is ready to install", update.version()).into()
-            }
-            UpdateState::Failed(message) => message.clone().into(),
-        }
+        status_line(&self.view()).into()
     }
 }
 
@@ -416,6 +472,83 @@ mod tests {
         };
         assert!(!downloading.can_check());
         assert_eq!(downloading.offered_version(), None);
+    }
+
+    fn available() -> UpdateView {
+        UpdateView::Available {
+            version: "1.2.0".into(),
+        }
+    }
+
+    #[test]
+    fn every_view_has_its_status_text() {
+        let downloading = UpdateView::Downloading {
+            version: "1.2.0".into(),
+            percent: 40,
+        };
+        let ready = UpdateView::Ready {
+            version: "1.2.0".into(),
+        };
+        let cases = [
+            (
+                UpdateView::Unsupported,
+                "Updates need the clipuh installer. This copy does not update itself.",
+            ),
+            (UpdateView::Idle, "Not checked yet"),
+            (UpdateView::Checking, "Checking…"),
+            (UpdateView::UpToDate, "clipuh is up to date"),
+            (available(), "Version 1.2.0 is available"),
+            (downloading, "Downloading version 1.2.0… 40%"),
+            (ready, "Version 1.2.0 is ready to install"),
+            (UpdateView::Failed("offline".into()), "offline"),
+        ];
+        for (view, text) in cases {
+            assert_eq!(status_line(&view), text);
+        }
+    }
+
+    #[test]
+    fn every_view_offers_the_right_action() {
+        let downloading = UpdateView::Downloading {
+            version: "1.2.0".into(),
+            percent: 0,
+        };
+        let ready = UpdateView::Ready {
+            version: "1.2.0".into(),
+        };
+        assert_eq!(action_for(&available()), Some(UpdateAction::Download));
+        assert_eq!(action_for(&ready), Some(UpdateAction::Restart));
+        for view in [
+            UpdateView::Idle,
+            UpdateView::UpToDate,
+            UpdateView::Failed("offline".into()),
+        ] {
+            assert_eq!(action_for(&view), Some(UpdateAction::Check));
+        }
+        for view in [UpdateView::Checking, downloading, UpdateView::Unsupported] {
+            assert_eq!(action_for(&view), None);
+        }
+    }
+
+    #[test]
+    fn the_state_maps_to_its_view() {
+        assert_eq!(UpdateState::Idle.view(), UpdateView::Idle);
+        assert_eq!(UpdateState::UpToDate.view(), UpdateView::UpToDate);
+        assert_eq!(
+            UpdateState::Downloading {
+                version: "1.2.0".into(),
+                percent: 7
+            }
+            .view(),
+            UpdateView::Downloading {
+                version: "1.2.0".into(),
+                percent: 7
+            }
+        );
+        assert_eq!(
+            UpdateState::Failed("offline".into()).view(),
+            UpdateView::Failed("offline".into())
+        );
     }
 
     #[test]
