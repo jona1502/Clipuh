@@ -91,6 +91,22 @@ pub(super) enum UpdateView {
     Failed(String),
 }
 
+/// How long ago a check finished, in a few coarse words.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the status text in the next change")
+)]
+fn ago(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        "just now".into()
+    } else if seconds < 3600 {
+        format!("{} min ago", seconds / 60)
+    } else {
+        format!("{} h ago", seconds / 3600)
+    }
+}
+
 /// The status text next to the update button.
 fn status_line(view: &UpdateView) -> String {
     match view {
@@ -563,6 +579,17 @@ mod tests {
             UpdateState::Failed("offline".into()).view(),
             UpdateView::Failed("offline".into())
         );
+    }
+
+    #[test]
+    fn ago_rounds_down_to_minutes_and_hours() {
+        let secs = Duration::from_secs;
+        assert_eq!(ago(secs(0)), "just now");
+        assert_eq!(ago(secs(59)), "just now");
+        assert_eq!(ago(secs(60)), "1 min ago");
+        assert_eq!(ago(secs(3599)), "59 min ago");
+        assert_eq!(ago(secs(3600)), "1 h ago");
+        assert_eq!(ago(secs(5 * 3600)), "5 h ago");
     }
 
     #[test]
