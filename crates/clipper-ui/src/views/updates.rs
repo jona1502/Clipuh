@@ -61,6 +61,13 @@ impl UpdateState {
         }
     }
 
+    /// A downloaded update found on disk may become [`Self::Ready`] unless that
+    /// already is the case or a download of it runs. A check or an offer must
+    /// not hide it, or the user would download it again.
+    fn takes_restored(&self) -> bool {
+        !matches!(self, Self::Ready(_) | Self::Downloading { .. })
+    }
+
     /// The version waiting for the user, for the hint in the sidebar.
     pub(super) fn offered_version(&self) -> Option<&str> {
         match self {
@@ -216,10 +223,13 @@ enum CheckOutcome {
     Failed,
 }
 
-/// What a finished check does to the state. `had_offer`: the check started
-/// from an offer whose download failed.
+/// What a finished check does to the state. `still_checking`: nothing else
+/// replaced the checking state meanwhile. `had_offer`: the check started from
+/// an offer whose download failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AfterCheck {
+    /// The state moved on while the check ran, so its result is dropped.
+    Keep,
     UpToDate,
     /// Take the newly found update as the offer.
     Offer,
@@ -231,7 +241,15 @@ enum AfterCheck {
     Failed,
 }
 
-fn after_check(manual: bool, outcome: CheckOutcome, had_offer: bool) -> AfterCheck {
+fn after_check(
+    still_checking: bool,
+    manual: bool,
+    outcome: CheckOutcome,
+    had_offer: bool,
+) -> AfterCheck {
+    if !still_checking {
+        return AfterCheck::Keep;
+    }
     match outcome {
         CheckOutcome::UpToDate => AfterCheck::UpToDate,
         CheckOutcome::Found => AfterCheck::Offer,
@@ -390,7 +408,7 @@ impl ClipperWindow {
                 .await;
             let restored = this.update(cx, |this, cx| {
                 if let Some(update) = downloaded
-                    && this.updates.can_check()
+                    && this.updates.state.takes_restored()
                 {
                     this.updates.state = UpdateState::Ready(update);
                     cx.notify();
@@ -469,7 +487,10 @@ impl ClipperWindow {
                     Ok(Some(_)) => CheckOutcome::Found,
                     Err(_) => CheckOutcome::Failed,
                 };
-                let next = after_check(manual, outcome, had_offer);
+                // Not `Checking` any more: the downloaded update was restored
+                // meanwhile and stays.
+                let still_checking = matches!(this.updates.state, UpdateState::Checking);
+                let next = after_check(still_checking, manual, outcome, had_offer);
                 // Read now: the user may have turned the checks off meanwhile.
                 let follow_up = may_follow_up(manual, this.config.app.check_for_updates);
                 let (found, error) = match result {
@@ -477,6 +498,7 @@ impl ClipperWindow {
                     Err(error) => (None, error),
                 };
                 match next {
+                    AfterCheck::Keep => {}
                     AfterCheck::UpToDate => this.updates.state = UpdateState::UpToDate,
                     AfterCheck::Offer => {
                         if let Some(update) = found {
@@ -707,6 +729,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_ready_or_downloading_update_refuses_the_restored_one() {
+        assert!(UpdateState::Idle.takes_restored());
+        assert!(UpdateState::Checking.takes_restored());
+        assert!(UpdateState::UpToDate.takes_restored());
+        assert!(UpdateState::Failed("offline".into()).takes_restored());
+        assert!(
+            !UpdateState::Downloading {
+                version: "1.2.0".into(),
+                percent: 1
+            }
+            .takes_restored()
+        );
+    }
+
+    #[test]
     fn a_failed_download_offers_a_fresh_check_instead() {
         assert_eq!(action_for(&available()), Some(UpdateAction::Download));
         assert_eq!(action_for(&stale()), Some(UpdateAction::Check));
@@ -719,13 +756,19 @@ mod tests {
     fn a_failed_check_keeps_the_offer_it_started_from() {
         use CheckOutcome::*;
         for manual in [false, true] {
-            assert_eq!(after_check(manual, Failed, true), AfterCheck::KeepOffer);
-            assert_eq!(after_check(manual, Found, true), AfterCheck::Offer);
+            assert_eq!(
+                after_check(true, manual, Failed, true),
+                AfterCheck::KeepOffer
+            );
+            assert_eq!(after_check(true, manual, Found, true), AfterCheck::Offer);
             // A pulled release: the offer is gone.
-            assert_eq!(after_check(manual, UpToDate, true), AfterCheck::UpToDate);
+            assert_eq!(
+                after_check(true, manual, UpToDate, true),
+                AfterCheck::UpToDate
+            );
         }
-        assert_eq!(after_check(false, Failed, false), AfterCheck::Idle);
-        assert_eq!(after_check(true, Failed, false), AfterCheck::Failed);
+        assert_eq!(after_check(true, false, Failed, false), AfterCheck::Idle);
+        assert_eq!(after_check(true, true, Failed, false), AfterCheck::Failed);
     }
 
     #[test]
@@ -916,6 +959,21 @@ mod tests {
             UpdateView::Failed("offline".into()),
         ] {
             assert!(!should_auto_download(false, true, &view));
+        }
+    }
+
+    #[test]
+    fn a_check_does_not_replace_a_restored_download() {
+        use CheckOutcome::*;
+        for manual in [false, true] {
+            for outcome in [UpToDate, Found, Failed] {
+                for had_offer in [false, true] {
+                    assert_eq!(
+                        after_check(false, manual, outcome, had_offer),
+                        AfterCheck::Keep
+                    );
+                }
+            }
         }
     }
 
