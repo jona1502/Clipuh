@@ -266,6 +266,28 @@ fn after_check(
     }
 }
 
+/// Whether the offer may be gone: only its failed download says so. A failed
+/// check says nothing about the offer, so the download stays on offer.
+fn offer_is_stale(notice: Option<&UpdateNotice>) -> bool {
+    matches!(notice, Some(UpdateNotice::DownloadFailed(_)))
+}
+
+/// The notice after a check from an offer failed. A failed download stays
+/// shown: the check could not clear its doubt, so a check stays on offer.
+/// Otherwise the user's own check reports its error, and a background check
+/// leaves the notice as it was.
+fn notice_after_failed_check(
+    previous: Option<UpdateNotice>,
+    manual: bool,
+    error: String,
+) -> Option<UpdateNotice> {
+    match previous {
+        Some(UpdateNotice::DownloadFailed(_)) => previous,
+        _ if manual => Some(UpdateNotice::CheckFailed(error)),
+        previous => previous,
+    }
+}
+
 /// What a newly found update leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FollowUp {
@@ -362,7 +384,7 @@ impl Updates {
         }
         self.state.view(
             self.last_check.map(|last| last.age(Instant::now())),
-            self.notice.is_some(),
+            offer_is_stale(self.notice.as_ref()),
         )
     }
 
@@ -589,11 +611,8 @@ impl ClipperWindow {
                     AfterCheck::KeepOffer => {
                         log::warn!("updates: check failed: {error}");
                         this.updates.state = previous;
-                        this.updates.notice = if manual {
-                            Some(UpdateNotice::CheckFailed(error))
-                        } else {
-                            previous_notice
-                        };
+                        this.updates.notice =
+                            notice_after_failed_check(previous_notice, manual, error);
                     }
                     AfterCheck::Idle => {
                         log::warn!("updates: check failed: {error}");
@@ -855,6 +874,59 @@ mod tests {
         // The offer is still named while it is checked again.
         assert_eq!(status_line(&stale()), "Version 1.2.0 is available");
         assert_eq!(stale().target_version(), Some("1.2.0"));
+    }
+
+    /// The view of an offer under `notice`, as `Updates::view` builds it.
+    fn offer_under(notice: Option<UpdateNotice>) -> UpdateView {
+        UpdateView::Available {
+            version: "1.2.0".into(),
+            download_failed: offer_is_stale(notice.as_ref()),
+        }
+    }
+
+    #[test]
+    fn only_a_failed_download_makes_the_offer_stale() {
+        assert!(offer_is_stale(Some(&UpdateNotice::DownloadFailed(
+            "gone".into()
+        ))));
+        for notice in [
+            None,
+            Some(UpdateNotice::CheckFailed("offline".into())),
+            Some(UpdateNotice::SaveFailed("disk full".into())),
+            Some(UpdateNotice::RestartBlocked("A clip is being saved.")),
+        ] {
+            assert!(!offer_is_stale(notice.as_ref()), "{notice:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_keeps_the_download_on_offer() {
+        // A manual check from a fine offer failed: the check error is shown,
+        // the download stays.
+        let next = notice_after_failed_check(None, true, "offline".into());
+        assert_eq!(next, Some(UpdateNotice::CheckFailed("offline".into())));
+        assert_eq!(action_for(&offer_under(next)), Some(UpdateAction::Download));
+        // A background check leaves a shown check error alone, too.
+        let shown = Some(UpdateNotice::CheckFailed("offline".into()));
+        let next = notice_after_failed_check(shown.clone(), false, "later".into());
+        assert_eq!(next, shown);
+        assert_eq!(action_for(&offer_under(next)), Some(UpdateAction::Download));
+    }
+
+    #[test]
+    fn a_failed_check_does_not_clear_the_doubt_of_a_failed_download() {
+        let failed = Some(UpdateNotice::DownloadFailed("gone".into()));
+        assert_eq!(
+            action_for(&offer_under(failed.clone())),
+            Some(UpdateAction::Check)
+        );
+        for manual in [false, true] {
+            let next = notice_after_failed_check(failed.clone(), manual, "offline".into());
+            assert_eq!(next, failed);
+            assert_eq!(action_for(&offer_under(next)), Some(UpdateAction::Check));
+        }
+        // Found again: a new offer starts without notice, so it downloads.
+        assert_eq!(action_for(&offer_under(None)), Some(UpdateAction::Download));
     }
 
     #[test]
