@@ -3,7 +3,7 @@
 //! and restart are always the user's click. The restart is refused while it
 //! would interrupt work, see [`restart_blocker`].
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipper_diagnostics::log;
 use clipper_update::{AvailableUpdate, InstallOnExit, ReadyUpdate, Updater};
@@ -40,11 +40,15 @@ impl UpdateState {
     }
 
     /// The plain data the Settings texts and buttons are derived from.
-    fn view(&self) -> UpdateView {
+    fn view(&self, last: Option<CheckAge>) -> UpdateView {
         match self {
-            Self::Idle => UpdateView::Idle,
+            Self::Idle => UpdateView::Idle {
+                last_failed: last.is_some_and(|last| last.failed),
+            },
             Self::Checking => UpdateView::Checking,
-            Self::UpToDate => UpdateView::UpToDate,
+            Self::UpToDate => UpdateView::UpToDate {
+                checked: last.map(|last| last.ago),
+            },
             Self::Available(update) => UpdateView::Available {
                 version: update.version().to_owned(),
             },
@@ -75,9 +79,15 @@ impl UpdateState {
 pub(super) enum UpdateView {
     /// This installation cannot update itself.
     Unsupported,
-    Idle,
+    /// `last_failed`: a background check ran and could not reach the server.
+    Idle {
+        last_failed: bool,
+    },
     Checking,
-    UpToDate,
+    /// `checked`: how long ago the last check finished.
+    UpToDate {
+        checked: Option<Duration>,
+    },
     Available {
         version: String,
     },
@@ -92,10 +102,6 @@ pub(super) enum UpdateView {
 }
 
 /// How long ago a check finished, in a few coarse words.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the status text in the next change")
-)]
 fn ago(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
@@ -107,15 +113,44 @@ fn ago(elapsed: Duration) -> String {
     }
 }
 
+/// When the last check finished and whether it failed.
+#[derive(Clone, Copy, Debug)]
+struct LastCheck {
+    at: Instant,
+    failed: bool,
+}
+
+/// [`LastCheck`] as data, relative to now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CheckAge {
+    ago: Duration,
+    failed: bool,
+}
+
+impl LastCheck {
+    fn age(self, now: Instant) -> CheckAge {
+        CheckAge {
+            ago: now.saturating_duration_since(self.at),
+            failed: self.failed,
+        }
+    }
+}
+
 /// The status text next to the update button.
 fn status_line(view: &UpdateView) -> String {
     match view {
         UpdateView::Unsupported => {
             "Updates need the clipuh installer. This copy does not update itself.".into()
         }
-        UpdateView::Idle => "Not checked yet".into(),
+        UpdateView::Idle { last_failed: true } => "Last check failed. Try again.".into(),
+        UpdateView::Idle { last_failed: false } => "Not checked yet".into(),
         UpdateView::Checking => "Checking…".into(),
-        UpdateView::UpToDate => "clipuh is up to date".into(),
+        UpdateView::UpToDate {
+            checked: Some(elapsed),
+        } => {
+            format!("clipuh is up to date (checked {})", ago(*elapsed))
+        }
+        UpdateView::UpToDate { checked: None } => "clipuh is up to date".into(),
         UpdateView::Available { version } => format!("Version {version} is available"),
         UpdateView::Downloading { version, percent } => {
             format!("Downloading version {version}… {percent}%")
@@ -130,7 +165,7 @@ fn action_for(view: &UpdateView) -> Option<UpdateAction> {
     match view {
         UpdateView::Available { .. } => Some(UpdateAction::Download),
         UpdateView::Ready { .. } => Some(UpdateAction::Restart),
-        UpdateView::Idle | UpdateView::UpToDate | UpdateView::Failed(_) => {
+        UpdateView::Idle { .. } | UpdateView::UpToDate { .. } | UpdateView::Failed(_) => {
             Some(UpdateAction::Check)
         }
         UpdateView::Unsupported | UpdateView::Checking | UpdateView::Downloading { .. } => None,
@@ -161,6 +196,8 @@ pub(super) struct Updates {
     updater: Option<Updater>,
     install: InstallOnExit,
     pub(super) state: UpdateState,
+    /// Set whenever a check finishes, for the status text.
+    last_check: Option<LastCheck>,
     /// Why the last "Restart and Update" was refused, or the download failed.
     pub(super) notice: Option<SharedString>,
     _background: Option<Task<()>>,
@@ -175,7 +212,8 @@ impl Updates {
         if self.updater.is_none() {
             return UpdateView::Unsupported;
         }
-        self.state.view()
+        self.state
+            .view(self.last_check.map(|last| last.age(Instant::now())))
     }
 
     pub(super) fn action(&self) -> Option<UpdateAction> {
@@ -317,6 +355,10 @@ impl ClipperWindow {
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { updater.check() }).await;
             this.update(cx, |this, cx| {
+                this.updates.last_check = Some(LastCheck {
+                    at: Instant::now(),
+                    failed: result.is_err(),
+                });
                 this.updates.state = match result {
                     Ok(None) => UpdateState::UpToDate,
                     Ok(Some(update)) => {
@@ -524,9 +566,22 @@ mod tests {
                 UpdateView::Unsupported,
                 "Updates need the clipuh installer. This copy does not update itself.",
             ),
-            (UpdateView::Idle, "Not checked yet"),
+            (UpdateView::Idle { last_failed: false }, "Not checked yet"),
+            (
+                UpdateView::Idle { last_failed: true },
+                "Last check failed. Try again.",
+            ),
             (UpdateView::Checking, "Checking…"),
-            (UpdateView::UpToDate, "clipuh is up to date"),
+            (
+                UpdateView::UpToDate { checked: None },
+                "clipuh is up to date",
+            ),
+            (
+                UpdateView::UpToDate {
+                    checked: Some(Duration::from_secs(5 * 60)),
+                },
+                "clipuh is up to date (checked 5 min ago)",
+            ),
             (available(), "Version 1.2.0 is available"),
             (downloading, "Downloading version 1.2.0… 40%"),
             (ready, "Version 1.2.0 is ready to install"),
@@ -549,8 +604,9 @@ mod tests {
         assert_eq!(action_for(&available()), Some(UpdateAction::Download));
         assert_eq!(action_for(&ready), Some(UpdateAction::Restart));
         for view in [
-            UpdateView::Idle,
-            UpdateView::UpToDate,
+            UpdateView::Idle { last_failed: false },
+            UpdateView::Idle { last_failed: true },
+            UpdateView::UpToDate { checked: None },
             UpdateView::Failed("offline".into()),
         ] {
             assert_eq!(action_for(&view), Some(UpdateAction::Check));
@@ -562,21 +618,27 @@ mod tests {
 
     #[test]
     fn the_state_maps_to_its_view() {
-        assert_eq!(UpdateState::Idle.view(), UpdateView::Idle);
-        assert_eq!(UpdateState::UpToDate.view(), UpdateView::UpToDate);
+        assert_eq!(
+            UpdateState::Idle.view(None),
+            UpdateView::Idle { last_failed: false }
+        );
+        assert_eq!(
+            UpdateState::UpToDate.view(None),
+            UpdateView::UpToDate { checked: None }
+        );
         assert_eq!(
             UpdateState::Downloading {
                 version: "1.2.0".into(),
                 percent: 7
             }
-            .view(),
+            .view(None),
             UpdateView::Downloading {
                 version: "1.2.0".into(),
                 percent: 7
             }
         );
         assert_eq!(
-            UpdateState::Failed("offline".into()).view(),
+            UpdateState::Failed("offline".into()).view(None),
             UpdateView::Failed("offline".into())
         );
     }
@@ -590,6 +652,35 @@ mod tests {
         assert_eq!(ago(secs(3599)), "59 min ago");
         assert_eq!(ago(secs(3600)), "1 h ago");
         assert_eq!(ago(secs(5 * 3600)), "5 h ago");
+    }
+
+    #[test]
+    fn the_last_check_shapes_the_idle_and_up_to_date_views() {
+        let ago = Duration::from_secs(90);
+        let failed = Some(CheckAge { ago, failed: true });
+        let fine = Some(CheckAge { ago, failed: false });
+        assert_eq!(
+            UpdateState::Idle.view(failed),
+            UpdateView::Idle { last_failed: true }
+        );
+        assert_eq!(
+            UpdateState::Idle.view(fine),
+            UpdateView::Idle { last_failed: false }
+        );
+        assert_eq!(
+            UpdateState::UpToDate.view(fine),
+            UpdateView::UpToDate { checked: Some(ago) }
+        );
+    }
+
+    #[test]
+    fn a_check_ages_from_when_it_finished() {
+        let at = Instant::now();
+        let last = LastCheck { at, failed: true };
+        let age = last.age(at + Duration::from_secs(125));
+        assert_eq!(age.ago, Duration::from_secs(125));
+        assert!(age.failed);
+        assert_eq!(last.age(at).ago, Duration::ZERO);
     }
 
     #[test]
