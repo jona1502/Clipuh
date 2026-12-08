@@ -113,6 +113,18 @@ fn ago(elapsed: Duration) -> String {
     }
 }
 
+impl UpdateView {
+    /// The version being offered, downloaded or waiting for the restart.
+    fn target_version(&self) -> Option<&str> {
+        match self {
+            Self::Available { version }
+            | Self::Downloading { version, .. }
+            | Self::Ready { version } => Some(version),
+            _ => None,
+        }
+    }
+}
+
 /// When the last check finished and whether it failed.
 #[derive(Clone, Copy, Debug)]
 struct LastCheck {
@@ -214,6 +226,11 @@ impl Updates {
         }
         self.state
             .view(self.last_check.map(|last| last.age(Instant::now())))
+    }
+
+    /// The newer version, from the offer until the restart.
+    pub(super) fn target_version(&self) -> Option<String> {
+        self.view().target_version().map(str::to_owned)
     }
 
     pub(super) fn action(&self) -> Option<UpdateAction> {
@@ -681,6 +698,27 @@ mod tests {
         assert_eq!(age.ago, Duration::from_secs(125));
         assert!(age.failed);
         assert_eq!(last.age(at).ago, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_target_version_is_known_from_the_offer_to_the_restart() {
+        let version = |view: UpdateView| view.target_version().map(str::to_owned);
+        assert_eq!(version(available()), Some("1.2.0".into()));
+        assert_eq!(
+            version(UpdateView::Downloading {
+                version: "1.2.0".into(),
+                percent: 3
+            }),
+            Some("1.2.0".into())
+        );
+        assert_eq!(
+            version(UpdateView::Ready {
+                version: "1.2.0".into()
+            }),
+            Some("1.2.0".into())
+        );
+        assert_eq!(version(UpdateView::Checking), None);
+        assert_eq!(version(UpdateView::Failed("offline".into())), None);
     }
 
     #[test]

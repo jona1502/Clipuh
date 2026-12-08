@@ -2017,6 +2017,11 @@ impl ClipperWindow {
                 "Installed Version",
                 field(t, super::version_label()),
             ))
+            .children(
+                updates
+                    .target_version()
+                    .map(|version| row(t, "Available Version", field(t, version))),
+            )
             .child(automatic)
             .child(
                 div()
