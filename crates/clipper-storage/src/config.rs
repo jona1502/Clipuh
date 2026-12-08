@@ -1293,7 +1293,31 @@ mod tests {
         assert!(!config.app.start_on_login);
         assert!(config.app.tray_icon);
         assert!(config.app.minimize_to_tray);
+        assert!(config.app.check_for_updates);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_file_from_before_the_update_check_keeps_it_on() {
+        let loaded: AppConfig = toml::from_str(
+            "[app]
+start_on_login = true
+",
+        )
+        .expect("legacy config");
+        assert!(loaded.app.start_on_login);
+        assert!(loaded.app.check_for_updates);
+    }
+
+    #[test]
+    fn turning_the_update_check_off_survives_a_round_trip() {
+        let mut config = AppConfig::default();
+        config.app.check_for_updates = false;
+
+        let toml = toml::to_string(&config).expect("serialize config");
+        let loaded: AppConfig = toml::from_str(&toml).expect("deserialize config");
+
+        assert!(!loaded.app.check_for_updates);
     }
 
     #[test]
