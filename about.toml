@@ -35,3 +35,9 @@ accepted = [
 
 # Known crates whose license files need help to be identified.
 workarounds = ["ring", "rustls", "chrono"]
+
+# Mozilla's root certificates for HTTPS in the updater (via `velopack`). A
+# permissive data license that only asks for its text to be included.
+# Accepted for this crate only; see docs/licensing.md.
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]

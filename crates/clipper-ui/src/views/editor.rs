@@ -341,6 +341,10 @@ impl ClipEditor {
         this
     }
 
+    pub fn is_exporting(&self) -> bool {
+        matches!(self.export, Export::Running { .. })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

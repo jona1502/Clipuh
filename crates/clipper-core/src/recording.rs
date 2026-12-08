@@ -6,6 +6,8 @@
 //! when something actually changed.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 
@@ -499,9 +501,16 @@ impl std::error::Error for SendCommandError {}
 pub struct RecorderHandle {
     commands: SyncSender<RecorderCommand>,
     events: async_channel::Receiver<RecorderEvent>,
+    saves: Arc<AtomicUsize>,
 }
 
 impl RecorderHandle {
+    /// Replay clips accepted for saving and not finished yet. Unlike the save
+    /// events, which are dropped while the UI queue is full, this is exact.
+    pub fn saves_in_flight(&self) -> usize {
+        self.saves.load(Ordering::SeqCst)
+    }
+
     pub fn send(&self, command: RecorderCommand) -> Result<(), SendCommandError> {
         self.commands
             .try_send(command)
@@ -521,6 +530,25 @@ impl RecorderHandle {
 pub struct RecorderEndpoint {
     pub commands: Receiver<RecorderCommand>,
     pub events: async_channel::Sender<RecorderEvent>,
+    saves: Arc<AtomicUsize>,
+}
+
+impl RecorderEndpoint {
+    /// Counts a replay save as in flight until the returned guard is dropped.
+    pub fn begin_save(&self) -> SaveGuard {
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        SaveGuard(Arc::clone(&self.saves))
+    }
+}
+
+/// Keeps one replay save counted in [`RecorderHandle::saves_in_flight`].
+#[derive(Debug)]
+pub struct SaveGuard(Arc<AtomicUsize>);
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Create the bounded UI <-> worker channel pair. Capacities must be >= 1.
@@ -530,14 +558,17 @@ pub fn recorder_channels(
 ) -> (RecorderHandle, RecorderEndpoint) {
     let (command_tx, command_rx) = sync_channel(command_capacity.max(1));
     let (event_tx, event_rx) = async_channel::bounded(event_capacity.max(1));
+    let saves = Arc::new(AtomicUsize::new(0));
     (
         RecorderHandle {
             commands: command_tx,
             events: event_rx,
+            saves: Arc::clone(&saves),
         },
         RecorderEndpoint {
             commands: command_rx,
             events: event_tx,
+            saves,
         },
     )
 }
@@ -545,6 +576,22 @@ pub fn recorder_channels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_count_until_their_guard_is_dropped() {
+        // No event is read and the event queue is tiny: the count must not
+        // depend on the (lossy) save events.
+        let (handle, endpoint) = recorder_channels(1, 1);
+        assert_eq!(handle.saves_in_flight(), 0);
+        let first = endpoint.begin_save();
+        let second = endpoint.begin_save();
+        assert_eq!(handle.clone().saves_in_flight(), 2);
+        drop(first);
+        assert_eq!(handle.saves_in_flight(), 1);
+        // Guards move to the export thread and may end there.
+        std::thread::spawn(move || drop(second)).join().unwrap();
+        assert_eq!(handle.saves_in_flight(), 0);
+    }
 
     #[test]
     fn noise_gate_settings_bound_nonfinite_and_overflow() {

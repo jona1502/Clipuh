@@ -162,6 +162,11 @@ impl StorageProjectionRun {
 }
 
 impl SettingsSaveOrder {
+    /// Whether any save was requested since the start.
+    pub fn any_requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
     pub fn request(&self) -> u64 {
         self.requested
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)

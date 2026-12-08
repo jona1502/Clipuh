@@ -108,6 +108,17 @@ and run it. Setup installs clipuh for your Windows account and adds a Start menu
 The release also includes a portable ZIP. Both downloads are unsigned, so Windows SmartScreen
 may warn on first start.
 
+**Updates:** versions after 0.1.1 that were installed with the setup can update themselves.
+clipuh asks GitHub for new versions (you can turn this off in Settings → General) and
+downloads and installs one only when you choose to (it can also download them in the
+background, but installing still needs a click). A downloaded update installs either with
+a restart or when you quit clipuh (while clipuh minimises to the tray, the default,
+closing the window does not quit it, so use the tray). It does not restart for an update while
+it is recording, saving or exporting. The portable ZIP does not update itself.
+
+**Coming from 0.1.1:** if you installed it with its setup, uninstall it in the Windows
+settings before you run the newer setup.
+
 Settings and clips are stored in your user profile, not next to the executable, so
 replacing the executable keeps them.
 

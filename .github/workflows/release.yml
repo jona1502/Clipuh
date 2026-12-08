@@ -15,6 +15,7 @@ on:
       - scripts/release/**
       - crates/clipper-app/Cargo.toml
       - crates/clipper-app/build.rs
+      - crates/clipper-update/**
 
 # Nothing by default; each job asks for what it needs.
 permissions: {}
@@ -116,10 +117,26 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: ./scripts/release/package.ps1 -Version $env:VERSION -OutDir dist
+      # Same version as the velopack crate; package-velopack.ps1 checks it.
+      - name: Install vpk
+        run: dotnet tool install --global vpk --version 1.2.161
+      - name: Test a real update
+        shell: pwsh
+        run: ./scripts/release/test-update.ps1
+      - name: Build installer and update package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./scripts/release/package-velopack.ps1 -Version $env:VERSION -OutDir dist/velopack
+      - name: Collect release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/release | Out-Null
+          Move-Item -Path dist/clipuh-v*-windows-x64.zip*, dist/velopack/* -Destination dist/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clipuh-windows-x64
-          path: dist/clipuh-v*-windows-x64.zip*
+          path: dist/release/*
           if-no-files-found: error
           retention-days: 14
 
@@ -142,15 +159,24 @@ jobs:
         working-directory: dist
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           zip="clipuh-${TAG}-windows-x64.zip"
-          expected="$(printf '%s\n' "$zip" "$zip.sha256")"
+          package="ClipuhApp-${VERSION}-full.nupkg"
+          expected="$(printf '%s\n' "$zip" "$zip.sha256" clipuh-setup.exe \
+            clipuh-setup.exe.sha256 "$package" releases.win.json | sort)"
           actual="$(find . -mindepth 1 -printf '%P\n' | sort)"
           if [[ "$actual" != "$expected" ]]; then
             echo "::error::unexpected release files: $actual"
             exit 1
           fi
-          sha256sum -c "$zip.sha256"
+          sha256sum -c "$zip.sha256" clipuh-setup.exe.sha256
+          # Installed copies refuse a package that does not match the feed.
+          feed="$(jq -r '.Assets[] | "\(.SHA256 | ascii_downcase)  \(.FileName)"' releases.win.json)"
+          if [[ "$feed" != "$(sha256sum "$package")" ]]; then
+            echo "::error::releases.win.json does not match $package: $feed"
+            exit 1
+          fi
 
       - name: Refuse to replace an existing release
         env:
@@ -166,31 +192,46 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           zip="clipuh-${TAG}-windows-x64.zip"
+          package="ClipuhApp-${VERSION}-full.nupkg"
           hash="$(cut -d' ' -f1 "dist/$zip.sha256")"
+          setup_hash="$(cut -d' ' -f1 dist/clipuh-setup.exe.sha256)"
           cat > notes.md <<EOF
           ## Download
 
-          Windows 10/11 x64: \`$zip\`. Unzip it anywhere and run \`clipuh.exe\`.
-          Settings, clips and logs live in your user profile, not next to the executable,
-          so replacing \`clipuh.exe\` with a newer version keeps them.
+          Windows 10/11 x64:
 
-          SHA-256: \`$hash\`
+          - \`clipuh-setup.exe\` (recommended) installs clipuh for your account. This
+            version can update itself.
+          - \`$zip\` is the portable version: unzip it anywhere and run \`clipuh.exe\`.
+            It does not update itself.
 
-          \`\`\`powershell
-          (Get-FileHash .\\$zip -Algorithm SHA256).Hash
-          \`\`\`
+          **Installed clipuh 0.1.1 with its setup?** Uninstall it in the Windows settings
+          before you run the new setup. Both versions use the same Start menu and sign-in
+          entries, so removing the old one later would break them.
 
-          This build is **not code-signed** yet; Windows SmartScreen may warn on first start.
-          The checksum detects a corrupted download, it does not prove who built the file.
+          The \`.nupkg\` and \`releases.win.json\` files are for the updater.
+
+          SHA-256:
+
+          - \`clipuh-setup.exe\`: \`$setup_hash\`
+          - \`$zip\`: \`$hash\`
+
+          These files are **not code-signed** yet; Windows SmartScreen may warn on first start.
+          The checksums detect a corrupted download, they do not prove who built the files.
           EOF
           args=()
           if [[ "$PRERELEASE" == true ]]; then
             args+=(--prerelease)
           fi
+          # gh uploads everything to a draft and publishes it last, so the updater
+          # never sees a release without its package.
           gh release create "$TAG" "dist/$zip" "dist/$zip.sha256" \
+            dist/clipuh-setup.exe dist/clipuh-setup.exe.sha256 \
+            "dist/$package" dist/releases.win.json \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "clipuh $TAG" \

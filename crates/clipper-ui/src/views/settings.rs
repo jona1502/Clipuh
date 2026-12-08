@@ -24,6 +24,8 @@ use gpui::{
     px, relative,
 };
 
+use super::quick_actions::closes_to_tray;
+use super::updates::{UpdateAction, UpdateState, quit_install_note};
 use super::{
     CaptureMenu, ClipperWindow, Confirm, Dismiss, HOTKEY_CONTEXT, Page, SelectNext, SelectPrevious,
 };
@@ -122,6 +124,14 @@ const TAB_SOUND: isize = 55;
 const TAB_ADVANCED: isize = 58;
 /// Diagnostics controls (logging toggle, verbosity, open logs, export).
 const TAB_DIAGNOSTICS: isize = 59;
+/// Update controls (automatic check, action button) on the General card.
+const TAB_UPDATES: isize = 64;
+/// "Download updates automatically", under the automatic check.
+const TAB_UPDATE_DOWNLOAD: isize = TAB_UPDATES + 1;
+/// The update action button, last in the card.
+const TAB_UPDATE_ACTION: isize = TAB_UPDATES + 2;
+/// "Install When I Quit", right after the action button it sits next to.
+const TAB_UPDATE_ON_QUIT: isize = TAB_UPDATES + 3;
 
 // Tab ranges must not overlap: nav, 7 dropdowns, audio pair, notify toggles.
 const _: () = {
@@ -132,7 +142,16 @@ const _: () = {
     assert!(TAB_SOUND + 3 <= TAB_ADVANCED);
     assert!(TAB_ACCENT_SWATCH + ACCENT_PRESETS.len() as isize <= TAB_ACCENT_INPUT);
     assert!(TAB_ADVANCED < TAB_DIAGNOSTICS);
+    assert!(TAB_DIAGNOSTICS + 5 <= TAB_UPDATES);
+    // The update controls in page order: check, download, action button,
+    // install on quit.
+    assert!(TAB_UPDATES < TAB_UPDATE_DOWNLOAD);
+    assert!(TAB_UPDATE_DOWNLOAD < TAB_UPDATE_ACTION);
+    assert!(TAB_UPDATE_ACTION < TAB_UPDATE_ON_QUIT);
 };
+
+/// Index of "General" in [`SECTIONS`]; its card holds the update controls.
+pub(super) const GENERAL_SECTION: usize = 6;
 
 /// The section list, in page order: (glyph, name, subtitle).
 pub(super) const SECTIONS: [(Icon, &str, &str); 8] = [
@@ -158,7 +177,11 @@ pub(super) const SECTIONS: [(Icon, &str, &str); 8] = [
         "Appearance",
         "Customize the look and feel of clipuh.",
     ),
-    (Icon::Settings, "General", "Startup and notifications."),
+    (
+        Icon::Settings,
+        "General",
+        "Startup, notifications and updates.",
+    ),
     (
         Icon::Settings,
         "Advanced",
@@ -1092,7 +1115,7 @@ impl ClipperWindow {
     }
 
     /// Shows only category `index`; the content starts at its top.
-    fn select_section(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_section(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= SECTIONS.len() {
             return;
         }
@@ -1891,7 +1914,8 @@ impl ClipperWindow {
             |this, on, cx| this.sync_startup(Some(on), cx),
         );
         let sound_controls = self.notification_sound_controls(t, window, cx);
-        card(t, 6)
+        let updates = self.updates_section(t, window, cx);
+        card(t, GENERAL_SECTION)
             .child(startup)
             .children(self.startup_error.clone().map(|error| error_note(t, error)))
             .child(div().h(px(1.)).bg(t.colors.border))
@@ -1946,6 +1970,156 @@ impl ClipperWindow {
                 window,
                 cx,
             ))
+            .child(div().h(px(1.)).bg(t.colors.border))
+            .child(updates)
+    }
+
+    /// Version, update status and the next update step.
+    fn updates_section(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let updates = &self.updates;
+        let supported = updates.supported();
+        let status = updates.status();
+        let failed = matches!(updates.state, UpdateState::Failed(_));
+        let action = updates.action();
+        let automatic = checkbox(
+            t,
+            "settings-update-check",
+            "Check for updates automatically",
+            Some("Asks GitHub for new versions. Nothing is installed without your click."),
+            self.config.app.check_for_updates,
+            supported,
+            TAB_UPDATES,
+            window,
+            cx,
+            |this, on, cx| {
+                this.config.app.check_for_updates = on;
+                this.persist_config(cx);
+                this.automatic_checks_changed(on, cx);
+            },
+        );
+        // Needs the check to run on its own, and an installation that can update.
+        let download = (supported && self.config.app.check_for_updates).then(|| {
+            checkbox(
+                t,
+                "settings-update-download",
+                "Download updates automatically",
+                Some("Installing still needs your click."),
+                self.config.app.auto_download_updates,
+                true,
+                TAB_UPDATE_DOWNLOAD,
+                window,
+                cx,
+                |this, on, cx| {
+                    this.config.app.auto_download_updates = on;
+                    this.persist_config(cx);
+                    this.automatic_download_changed(on, cx);
+                },
+            )
+        });
+        // Only a restart can be blocked, by what clipuh is busy with.
+        let blocked = (action == Some(UpdateAction::Restart))
+            .then(|| self.restart_blocked(cx))
+            .flatten();
+        let action_button = action.map(|action| {
+            let element = button(
+                t,
+                "settings-update-action",
+                action.label(),
+                ButtonVariant::Secondary,
+                None,
+                blocked.is_none(),
+            );
+            // Dimmed while blocked, but still clickable: the block is read from
+            // state that does not notify Settings when it ends, so it may be
+            // stale. The click checks again and reports the reason.
+            activatable(element, t, TAB_UPDATE_ACTION, window, cx, |this, _, cx| {
+                this.run_update_action(cx)
+            })
+        });
+        // Offered next to the restart until chosen; the status then says so.
+        let on_quit = updates.quit_install_offered().then(|| {
+            let element = button(
+                t,
+                "settings-update-on-quit",
+                "Install When I Quit",
+                ButtonVariant::Secondary,
+                None,
+                true,
+            );
+            activatable(element, t, TAB_UPDATE_ON_QUIT, window, cx, |this, _, cx| {
+                this.install_on_quit(cx)
+            })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Updates"),
+            )
+            .child(row(
+                t,
+                "Installed Version",
+                field(t, super::version_label()),
+            ))
+            .children(
+                updates
+                    .target_version()
+                    .map(|version| row(t, "Available Version", field(t, version))),
+            )
+            .child(automatic)
+            .children(download)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .children(action_button)
+                    .children(on_quit)
+                    .child(if failed {
+                        error_note(t, status)
+                    } else {
+                        note(t, status)
+                    }),
+            )
+            .children(updates.progress().map(|percent| {
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(t.colors.border)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(f32::from(percent) / 100.))
+                            .bg(t.colors.accent),
+                    )
+            }))
+            .when(action == Some(UpdateAction::Restart), |this| {
+                this.child(note(
+                    t,
+                    "Restarting clears the current Instant Replay buffer. Save a clip first if you need it.",
+                ))
+            })
+            .when(action == Some(UpdateAction::Restart), |this| {
+                let app = &self.config.app;
+                this.child(note(
+                    t,
+                    quit_install_note(closes_to_tray(app.tray_icon, app.minimize_to_tray)),
+                ))
+            })
+            .children(blocked.map(|reason| note(t, reason)))
+            .children(
+                updates
+                    .notice
+                    .as_ref()
+                    .filter(|notice| notice.visible(action == Some(UpdateAction::Restart)))
+                    .map(|notice| error_note(t, notice.text())),
+            )
     }
 
     fn settings_advanced_card(

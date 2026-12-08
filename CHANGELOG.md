@@ -8,6 +8,28 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+### Added
+
+- Updates: clipuh looks for new versions (can be turned off) and downloads and installs
+  one when you choose to. It does not restart while it is recording, saving or exporting.
+  If clipuh cannot start, it offers a newer version. Needs the new setup; the portable ZIP
+  does not update itself. Uninstall a 0.1.1 that was installed with its setup first.
+- Settings > General update controls:
+  - Turning on "Check for updates automatically" checks right away.
+  - Shows how long ago updates were checked once clipuh is up to date, and says
+    "Last check failed. Try again." when a background check failed and nothing else
+    is going on.
+  - Shows the available version and a progress bar while an update downloads.
+  - A failed download keeps the offered update, so retrying is one click.
+  - "Restart and Update" is dimmed up front, with the reason, while a recording,
+    clip save or export is running; clicking it checks again.
+  - Portable and development copies explain why they cannot update themselves.
+  - New optional setting "Download updates automatically" (off by default). It only
+    downloads; installing still needs a click.
+  - New "Install When I Quit" button for a downloaded update: it installs when you quit
+    clipuh, without restarting it. While clipuh minimises to the tray (the
+    default), closing the window does not quit, so quit it from the tray.
+
 ### Fixed
 
 - Desktop Audio keeps recording when two or more applications are recorded as

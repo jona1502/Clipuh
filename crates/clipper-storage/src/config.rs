@@ -870,6 +870,12 @@ pub struct AppSettings {
     pub tray_icon: bool,
     /// Whether closing the window should minimize to the tray when supported.
     pub minimize_to_tray: bool,
+    /// Look for new versions in the background. Nothing is downloaded or
+    /// installed without the user asking for it.
+    pub check_for_updates: bool,
+    /// Download offered updates in the background. Installing still needs the
+    /// user's click.
+    pub auto_download_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -881,6 +887,8 @@ impl Default for AppSettings {
             start_on_login: false,
             tray_icon: true,
             minimize_to_tray: true,
+            check_for_updates: true,
+            auto_download_updates: false,
         }
     }
 }
@@ -1289,7 +1297,44 @@ mod tests {
         assert!(!config.app.start_on_login);
         assert!(config.app.tray_icon);
         assert!(config.app.minimize_to_tray);
+        assert!(config.app.check_for_updates);
+        assert!(!config.app.auto_download_updates);
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn a_file_from_before_the_update_check_keeps_it_on() {
+        let loaded: AppConfig = toml::from_str(
+            "[app]
+start_on_login = true
+",
+        )
+        .expect("legacy config");
+        assert!(loaded.app.start_on_login);
+        assert!(loaded.app.check_for_updates);
+        assert!(!loaded.app.auto_download_updates);
+    }
+
+    #[test]
+    fn enabling_auto_download_survives_a_round_trip() {
+        let mut config = AppConfig::default();
+        config.app.auto_download_updates = true;
+
+        let toml = toml::to_string(&config).expect("serialize config");
+        let loaded: AppConfig = toml::from_str(&toml).expect("deserialize config");
+
+        assert!(loaded.app.auto_download_updates);
+    }
+
+    #[test]
+    fn turning_the_update_check_off_survives_a_round_trip() {
+        let mut config = AppConfig::default();
+        config.app.check_for_updates = false;
+
+        let toml = toml::to_string(&config).expect("serialize config");
+        let loaded: AppConfig = toml::from_str(&toml).expect("deserialize config");
+
+        assert!(!loaded.app.check_for_updates);
     }
 
     #[test]

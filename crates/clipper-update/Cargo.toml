@@ -1,0 +1,13 @@
+[package]
+name = "clipper-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log = "0.4"
+semver = "1"
+# Keep in step with the `vpk` version in scripts/release/package-velopack.ps1:
+# the updater in a package and this library must understand each other.
+velopack = "=1.2.161"

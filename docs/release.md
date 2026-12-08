@@ -39,6 +39,9 @@ at the old file; the setting then shows as off and turning it on again rewrites 
      `workflow_call`) on the tagged commit;
    - builds `cargo build --release --locked -p clipper-app --bin clipuh` on `windows-latest`
      and packages it with [`scripts/release/package.ps1`](../scripts/release/package.ps1);
+   - runs a real update with a test app
+     ([`test-update.ps1`](../scripts/release/test-update.ps1)), then builds the installer and
+     the update package ([`package-velopack.ps1`](../scripts/release/package-velopack.ps1));
    - waits for the `release` environment (if it has required reviewers), verifies the
      checksum and creates the GitHub Release with `gh release create --verify-tag`.
 
@@ -63,6 +66,12 @@ prereleases. Leading zeros, build metadata (`+…`) and other suffixes are rejec
 | --- | --- |
 | `clipuh-vX.Y.Z-windows-x64.zip` | `clipuh.exe`, `THIRD_PARTY_NOTICES.md` |
 | `clipuh-vX.Y.Z-windows-x64.zip.sha256` | `<sha256>  clipuh-vX.Y.Z-windows-x64.zip` (`sha256sum -c` format) |
+| `clipuh-setup.exe` | Velopack installer (per user, no admin rights) |
+| `clipuh-setup.exe.sha256` | Checksum in the same format |
+| `ClipuhApp-X.Y.Z-full.nupkg` | Package that installed copies download |
+| `releases.win.json` | Update feed: version, size and checksum of the package |
+
+Do not rename, replace or remove the last two on a published release: the updater reads them.
 
 `clipuh.exe` is self-contained: icons, sounds and the window icon are compiled in, and Media
 Foundation, Direct3D 11 and WASAPI are part of Windows. The packaging script checks that the
@@ -70,17 +79,76 @@ executable is a 64-bit GUI-subsystem image and that the archive holds exactly th
 files. The ZIP keeps the executable name stable (`clipuh.exe`) while the download name
 carries the version.
 
-The checksum detects corrupted downloads. It is not a signature: builds are **not
+The checksums detect corrupted downloads. They are not signatures: builds are **not
 code-signed** yet, which is a separate release task.
+
+## Updates
+
+Copies installed with `clipuh-setup.exe` update themselves with
+[Velopack](https://velopack.io) (`crates/clipper-update`). The portable ZIP and the 0.1.1
+installer cannot; Settings → General says so there.
+
+- **Check:** shortly after the start and every 6 hours, clipuh asks the GitHub API for the
+  releases of `jona1502/Clipuh`, without credentials. The check can be turned off. Stable
+  versions only see stable releases; prerelease versions also see prereleases.
+- **Download and restart:** only when the user clicks. A downloaded update is never installed
+  by just starting clipuh again.
+- **Busy:** the restart is refused during a recording, a clip save, an editor export, an audio
+  test, a library change, another file export or import, or while Instant Replay starts or
+  stops. A running Instant Replay does not block it, but its buffer is cleared.
+- **Order:** clipuh shuts down normally first. Velopack's updater starts last, because it
+  waits only 60 seconds for clipuh to exit.
+- **Failed start:** if clipuh cannot start (for example because it rejects the settings file),
+  it offers a newer version after the error message.
+
+**Trust:** the updater checks the size and checksum of a package against `releases.win.json`,
+which comes from the same release. It does not check a code signature. Anyone who can publish
+releases in this repository can therefore ship an update to every user: protect the account,
+the `v*` tags and the `release` environment (see below). Signing the files alone would not
+change this; the updater would also have to check the signature.
+
+**Fixed values:**
+
+- The pack id `ClipuhApp` must never change. It must not be `clipuh` either: Velopack installs
+  to `%LOCALAPPDATA%\<pack id>` and deletes that folder on uninstall, and
+  `%LOCALAPPDATA%\clipuh` holds the logs.
+- The repository in `crates/clipper-update/src/lib.rs` is compiled in. If it moves, installed
+  copies depend on GitHub's redirect.
+- The `velopack` crate and `vpk` must have the same version (`package-velopack.ps1` checks
+  it). Update both together, including the `vpk` version in `release.yml`.
+
+**A broken release:** publish a fixed, higher version. The updater never downgrades.
+
+**Moving from the 0.1.1 installer:** it was built outside this repository (NSIS), installs to
+`%LOCALAPPDATA%\Programs\clipuh` and uses the same Start menu and sign-in entries. Users must
+uninstall it before they run the new setup. If a sign-in entry is still there, the new setup
+points it at the new copy; otherwise users turn it on again in Settings. Before the first
+Velopack release, check on a test machine that the old uninstaller keeps
+`%APPDATA%\Clipper` (settings), `%LOCALAPPDATA%\Clipper` (replay cache) and the clips.
+
+### Testing updates
+
+`test-update.ps1` runs the real update path with a small test app in a temporary folder. It
+installs nothing and does not touch clipuh or its data:
+
+```text
+dotnet tool install --global vpk --version 1.2.161
+pwsh scripts/release/test-update.ps1
+```
+
+It covers installing with and without a restart afterwards, and a damaged package. It does not cover the installer, the uninstaller, GitHub as the source or clipuh itself.
+Before the first stable release with updates, publish two prereleases (for example
+`v0.2.0-rc.1` and `v0.2.0-rc.2`) and, on a test machine, install the first, update to the
+second, check the settings, clips and sign-in entry, try an update during a recording, and
+uninstall.
 
 ## Dry runs
 
-PRs that touch the release workflow, `ci.yml`, `scripts/release/` or the `clipper-app`
-manifest/build script run the workflow up to the packaged artifact (uploaded to the run for
+PRs that touch the release workflow, `ci.yml`, `scripts/release/`, `crates/clipper-update/`
+or the `clipper-app` manifest/build script run the workflow up to the packaged artifact (uploaded to the run for
 14 days), using the version currently in `Cargo.toml`. The publish job never runs for PRs.
-A real end-to-end publication has not been exercised yet; the first test should be a
-prerelease tag (for example `v0.1.1-rc.1` with that version in `Cargo.toml`) that can be
-deleted afterwards.
+Publishing the installer and the update files has not been exercised yet; the first test
+should be the prereleases described in [Testing updates](#testing-updates).
 
 ## Hardware validation
 
@@ -109,22 +177,19 @@ instance, replay and recording work, and logs appear in `%LOCALAPPDATA%\clipuh\l
 - Rust build caches are only restored from `main` and the release's own tag scope, never
   from pull requests.
 
-## Private repository
+## Public repository
 
-Clipuh is currently a private repository. Release assets there are only downloadable by
-signed-in users with access, so they are not a public distribution channel, and the app
-must never embed GitHub credentials to fetch them. Public downloads and the future updater
-will likely need a separate public binary-release repository (or another host); that is a
-separate decision, as is changing the repository's visibility.
+The updater and the download links need `jona1502/Clipuh` to stay public: release files of a
+private repository are only available to signed-in users with access. The app must never
+embed GitHub credentials to fetch them. Making the repository private again would stop
+updates for every installed copy.
 
 ## Extending the pipeline
 
 The jobs are split so later release work slots in without reshaping the workflow:
 
-- **Code signing:** sign `clipuh.exe` in the `build` job before `package.ps1`, and the
-  installer after it, with the key held in the `release` environment.
-- **Velopack:** add a step after the release build that runs `vpk pack` on the staged
-  payload and uploads the installer and update packages with the other assets; the
-  native update manager is app-side work and is not part of this pipeline.
+- **Code signing:** sign `clipuh.exe` in the `build` job before `package.ps1`. Pass the
+  signing options to `vpk pack`, which also signs the updater and the installer; signing
+  files after packing would break the checksums. Hold the key in a protected environment.
 - **Public distribution:** add a publish target next to `publish`, again gated by the
   `release` environment.

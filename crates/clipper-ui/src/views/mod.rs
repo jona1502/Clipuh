@@ -8,6 +8,7 @@ mod recent_card;
 mod settings;
 mod source_card;
 mod storage_card;
+mod updates;
 
 use clipper_core::hotkey::Hotkey;
 use clipper_core::recording::{RecorderCommand, RecorderEvent, RecorderHandle};
@@ -257,6 +258,8 @@ pub struct ClipperWindow {
     nav_focus: Vec<FocusHandle>,
     palette: Option<CommandPalette>,
     config_persistence: std::sync::Arc<crate::state::SettingsSaveOrder>,
+    /// The settings were flushed for the quit, see [`Self::save_config_on_quit`].
+    config_saved_on_quit: bool,
     audio_devices: Vec<clipper_audio::AudioDevice>,
     audio_apps: Vec<clipper_audio::windows::AudioApplication>,
     audio_capabilities: Option<clipper_audio::AudioCapabilities>,
@@ -334,6 +337,7 @@ pub struct ClipperWindow {
     diagnostics_exporting: bool,
     notification_sound_importing: bool,
     notification_sound_notice: Option<String>,
+    updates: updates::Updates,
 }
 
 impl ClipperWindow {
@@ -580,6 +584,7 @@ impl ClipperWindow {
             nav_focus,
             palette: None,
             config_persistence: Default::default(),
+            config_saved_on_quit: false,
             audio_devices: Vec::new(),
             audio_apps: Vec::new(),
             audio_capabilities: None,
@@ -631,6 +636,7 @@ impl ClipperWindow {
             diagnostics_exporting: false,
             notification_sound_importing: false,
             notification_sound_notice: None,
+            updates: Default::default(),
         };
         this.storage_projection_cache.refresh(&this.config);
         this.refresh_storage(cx);
@@ -638,6 +644,16 @@ impl ClipperWindow {
         this.send(RecorderCommand::RefreshSources);
         this.refresh_audio_lists(cx);
         this.register_hotkey(cx);
+        // Every way out saves the settings: the tray's Exit, Ctrl+Q and the
+        // restart quit through the app hook, a close that quits (no tray or
+        // "minimise to tray" off) may drop this window before the app quits,
+        // so its release saves too.
+        cx.on_app_quit(|this, _| {
+            this.save_config_on_quit();
+            async {}
+        })
+        .detach();
+        cx.on_release(|this, _| this.save_config_on_quit()).detach();
         this
     }
 
@@ -673,6 +689,30 @@ impl ClipperWindow {
             }
         })
         .detach();
+    }
+
+    /// Saves pending settings changes before returning, for a quit that must
+    /// not lose them. An unchanged settings file is not rewritten.
+    fn save_config_now(&mut self) -> Result<(), String> {
+        let persistence = &self.config_persistence;
+        if !persistence.any_requested() && !self.audio_gain_dirty && !self.audio_gate_dirty {
+            return Ok(());
+        }
+        persistence.save(persistence.request(), || {
+            self.config.save().map_err(|error| error.to_string())
+        })
+    }
+
+    /// Flushes the settings once for a quit, which would cut off the
+    /// background save of a recent change. One synchronous write of a small
+    /// file, and only when something was ever changed.
+    fn save_config_on_quit(&mut self) {
+        if std::mem::replace(&mut self.config_saved_on_quit, true) {
+            return;
+        }
+        if let Err(error) = self.save_config_now() {
+            clipper_diagnostics::log::error!("settings could not be saved on quit: {error}");
+        }
     }
 
     /// Queues a command; a full or closed queue surfaces as an error banner.
@@ -979,7 +1019,21 @@ impl ClipperWindow {
                             .text_xs()
                             .text_color(t.colors.text_muted)
                             .child(version_label()),
-                    ),
+                    )
+                    .children(self.updates.state.offered_version().map(|version| {
+                        div()
+                            .id("sidebar-update")
+                            .flex_none()
+                            .mt(px(4.))
+                            .text_xs()
+                            .text_color(t.colors.accent)
+                            .cursor_pointer()
+                            .tooltip(tooltip(format!("clipuh {version} is available")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_updates(window, cx)),
+                            )
+                            .child("Update")
+                    })),
             )
             // Navigation scrolls when expanded categories do not fit; logo and
             // storage stay visible.
