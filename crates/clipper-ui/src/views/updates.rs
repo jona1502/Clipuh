@@ -2,7 +2,8 @@
 //! version. The check runs on its own (and can be turned off), and the download
 //! only follows it when the user turned that on, see [`should_auto_download`].
 //! The restart is always the user's click. It is refused while it would
-//! interrupt work, see [`restart_blocker`].
+//! interrupt work, see [`restart_blocker`]. Alternatively the update is
+//! installed when clipuh quits, without a restart.
 
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,7 @@ impl UpdateState {
             },
             Self::Ready(update) => UpdateView::Ready {
                 version: update.version().to_owned(),
+                on_quit: false,
             },
             Self::Failed(message) => UpdateView::Failed(message.clone()),
         }
@@ -105,8 +107,10 @@ pub(super) enum UpdateView {
         version: String,
         percent: u8,
     },
+    /// `on_quit`: the user chose to install it when clipuh quits.
     Ready {
         version: String,
+        on_quit: bool,
     },
     Failed(String),
 }
@@ -129,7 +133,7 @@ impl UpdateView {
         match self {
             Self::Available { version, .. }
             | Self::Downloading { version, .. }
-            | Self::Ready { version } => Some(version),
+            | Self::Ready { version, .. } => Some(version),
             _ => None,
         }
     }
@@ -191,7 +195,14 @@ fn status_line(view: &UpdateView) -> String {
         UpdateView::Downloading { version, percent } => {
             format!("Downloading version {version}… {percent}%")
         }
-        UpdateView::Ready { version } => format!("Version {version} is ready to install"),
+        UpdateView::Ready {
+            version,
+            on_quit: false,
+        } => format!("Version {version} is ready to install"),
+        UpdateView::Ready {
+            version,
+            on_quit: true,
+        } => format!("Version {version} will be installed when you quit clipuh."),
         UpdateView::Failed(message) => message.clone(),
     }
 }
@@ -212,6 +223,12 @@ fn action_for(view: &UpdateView) -> Option<UpdateAction> {
         }
         UpdateView::Unsupported | UpdateView::Checking | UpdateView::Downloading { .. } => None,
     }
+}
+
+/// Whether "install when I quit" is still on offer: once chosen it is done,
+/// and only a downloaded update can be installed at all.
+fn quit_install_offered(view: &UpdateView) -> bool {
+    matches!(view, UpdateView::Ready { on_quit: false, .. })
 }
 
 /// Whether a finished check should start the download by itself: only a
@@ -368,6 +385,8 @@ pub(super) struct Updates {
     pub(super) state: UpdateState,
     /// Set whenever a check finishes, for the status text.
     last_check: Option<LastCheck>,
+    /// The downloaded update was set to install when clipuh quits.
+    scheduled_on_quit: bool,
     /// Why the last "Restart and Update" was refused, or a step failed.
     pub(super) notice: Option<UpdateNotice>,
     _background: Option<Task<()>>,
@@ -382,10 +401,19 @@ impl Updates {
         if self.updater.is_none() {
             return UpdateView::Unsupported;
         }
-        self.state.view(
+        let mut view = self.state.view(
             self.last_check.map(|last| last.age(Instant::now())),
             offer_is_stale(self.notice.as_ref()),
-        )
+        );
+        if let UpdateView::Ready { on_quit, .. } = &mut view {
+            *on_quit = self.scheduled_on_quit;
+        }
+        view
+    }
+
+    /// Whether the Settings page may offer "install when I quit".
+    pub(super) fn quit_install_offered(&self) -> bool {
+        quit_install_offered(&self.view())
     }
 
     /// A check would not interrupt a running step. An offer is only checked
@@ -550,6 +578,27 @@ impl ClipperWindow {
             Some(UpdateAction::Restart) => self.restart_into_update(cx),
             None => {}
         }
+    }
+
+    /// Installs the downloaded update when clipuh quits, without a restart.
+    /// Nothing quits now, so nothing is refused or saved here: the install
+    /// follows a quit the user makes, after the normal shutdown, and a later
+    /// restart request replaces this one.
+    #[expect(dead_code, reason = "the Settings button follows in the next commit")]
+    pub(super) fn install_on_quit(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Ready(update) = self.updates.state.clone() else {
+            return;
+        };
+        if !self.updates.quit_install_offered() {
+            return;
+        }
+        log::info!(
+            "updates: version {} installs when clipuh quits",
+            update.version()
+        );
+        self.updates.install.request_without_restart(update);
+        self.updates.scheduled_on_quit = true;
+        cx.notify();
     }
 
     /// `manual`: the user asked, so a failure is shown. A failed background
@@ -743,6 +792,7 @@ impl ClipperWindow {
         self.updates.notice = None;
         log::info!("updates: restarting into version {}", update.version());
         self.updates.install.request(update);
+        self.updates.scheduled_on_quit = false;
         cx.quit();
     }
 
@@ -842,6 +892,13 @@ mod tests {
         UpdateView::Available {
             version: "1.2.0".into(),
             download_failed: false,
+        }
+    }
+
+    fn scheduled() -> UpdateView {
+        UpdateView::Ready {
+            version: "1.2.0".into(),
+            on_quit: true,
         }
     }
 
@@ -956,6 +1013,7 @@ mod tests {
         };
         let ready = UpdateView::Ready {
             version: "1.2.0".into(),
+            on_quit: false,
         };
         let cases = [
             (
@@ -981,6 +1039,10 @@ mod tests {
             (available(), "Version 1.2.0 is available"),
             (downloading, "Downloading version 1.2.0… 40%"),
             (ready, "Version 1.2.0 is ready to install"),
+            (
+                scheduled(),
+                "Version 1.2.0 will be installed when you quit clipuh.",
+            ),
             (UpdateView::Failed("offline".into()), "offline"),
         ];
         for (view, text) in cases {
@@ -996,6 +1058,7 @@ mod tests {
         };
         let ready = UpdateView::Ready {
             version: "1.2.0".into(),
+            on_quit: false,
         };
         assert_eq!(action_for(&available()), Some(UpdateAction::Download));
         assert_eq!(action_for(&ready), Some(UpdateAction::Restart));
@@ -1010,6 +1073,45 @@ mod tests {
         for view in [UpdateView::Checking, downloading, UpdateView::Unsupported] {
             assert_eq!(action_for(&view), None);
         }
+    }
+
+    #[test]
+    fn install_on_quit_is_offered_once_for_a_ready_update() {
+        let ready = UpdateView::Ready {
+            version: "1.2.0".into(),
+            on_quit: false,
+        };
+        assert!(quit_install_offered(&ready));
+        assert!(!quit_install_offered(&scheduled()));
+        for view in [
+            UpdateView::Unsupported,
+            UpdateView::Idle { last_failed: false },
+            UpdateView::Checking,
+            UpdateView::UpToDate { checked: None },
+            available(),
+            UpdateView::Downloading {
+                version: "1.2.0".into(),
+                percent: 5,
+            },
+            UpdateView::Failed("offline".into()),
+        ] {
+            assert!(!quit_install_offered(&view), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_scheduled_update_can_still_restart() {
+        assert_eq!(action_for(&scheduled()), Some(UpdateAction::Restart));
+        assert_eq!(scheduled().target_version(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn the_scheduling_flag_shows_only_on_a_ready_update() {
+        let mut updates = Updates::default();
+        assert!(!updates.quit_install_offered());
+        // Without an updater the view stays unsupported, flag or not.
+        updates.scheduled_on_quit = true;
+        assert_eq!(updates.view(), UpdateView::Unsupported);
     }
 
     #[test]
@@ -1108,7 +1210,8 @@ mod tests {
         );
         assert_eq!(
             version(UpdateView::Ready {
-                version: "1.2.0".into()
+                version: "1.2.0".into(),
+                on_quit: false,
             }),
             Some("1.2.0".into())
         );
@@ -1134,6 +1237,7 @@ mod tests {
     fn only_a_background_check_with_the_setting_on_downloads() {
         let ready = UpdateView::Ready {
             version: "1.2.0".into(),
+            on_quit: false,
         };
         // Offered, setting on, background check: the only yes.
         assert!(should_auto_download(false, true, &available()));
@@ -1238,6 +1342,7 @@ mod tests {
         // And neither of them offers a check meanwhile.
         let ready = UpdateView::Ready {
             version: "1.2.0".into(),
+            on_quit: false,
         };
         assert_eq!(action_for(&ready), Some(UpdateAction::Restart));
         let downloading = UpdateView::Downloading {
