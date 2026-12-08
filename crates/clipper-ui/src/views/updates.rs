@@ -803,6 +803,8 @@ impl ClipperWindow {
             self.updates.notice = Some(UpdateNotice::SaveFailed(error.to_string()));
             return;
         }
+        // Saved just now: the quit hook has nothing left to write.
+        self.config_saved_on_quit = true;
         self.updates.notice = None;
         log::info!("updates: restarting into version {}", update.version());
         self.updates.install.request(update);

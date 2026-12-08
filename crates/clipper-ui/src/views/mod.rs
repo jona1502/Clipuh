@@ -258,6 +258,8 @@ pub struct ClipperWindow {
     nav_focus: Vec<FocusHandle>,
     palette: Option<CommandPalette>,
     config_persistence: std::sync::Arc<crate::state::SettingsSaveOrder>,
+    /// The settings were flushed for the quit, see [`Self::save_config_on_quit`].
+    config_saved_on_quit: bool,
     audio_devices: Vec<clipper_audio::AudioDevice>,
     audio_apps: Vec<clipper_audio::windows::AudioApplication>,
     audio_capabilities: Option<clipper_audio::AudioCapabilities>,
@@ -582,6 +584,7 @@ impl ClipperWindow {
             nav_focus,
             palette: None,
             config_persistence: Default::default(),
+            config_saved_on_quit: false,
             audio_devices: Vec::new(),
             audio_apps: Vec::new(),
             audio_capabilities: None,
@@ -641,6 +644,16 @@ impl ClipperWindow {
         this.send(RecorderCommand::RefreshSources);
         this.refresh_audio_lists(cx);
         this.register_hotkey(cx);
+        // Every way out saves the settings: the tray's Exit, Ctrl+Q and the
+        // restart quit through the app hook, a close that quits (no tray or
+        // "minimise to tray" off) may drop this window before the app quits,
+        // so its release saves too.
+        cx.on_app_quit(|this, _| {
+            this.save_config_on_quit();
+            async {}
+        })
+        .detach();
+        cx.on_release(|this, _| this.save_config_on_quit()).detach();
         this
     }
 
@@ -688,6 +701,18 @@ impl ClipperWindow {
         persistence.save(persistence.request(), || {
             self.config.save().map_err(|error| error.to_string())
         })
+    }
+
+    /// Flushes the settings once for a quit, which would cut off the
+    /// background save of a recent change. One synchronous write of a small
+    /// file, and only when something was ever changed.
+    fn save_config_on_quit(&mut self) {
+        if std::mem::replace(&mut self.config_saved_on_quit, true) {
+            return;
+        }
+        if let Err(error) = self.save_config_now() {
+            clipper_diagnostics::log::error!("settings could not be saved on quit: {error}");
+        }
     }
 
     /// Queues a command; a full or closed queue surfaces as an error banner.
