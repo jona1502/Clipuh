@@ -469,14 +469,28 @@ fn o_p_x_restart_and_drop_during_save() {
         layout(1, 1920, 1080),
     )
     .unwrap();
-    // Fed in 2 s chunks with a short pause, like the existing disk test:
-    // capture is paced in reality, so the spill thread keeps up (pushed all
-    // at once, the 2x RAM cap would evict GOPs before their spill finished).
+    // Fed in 2 s chunks, each followed by a wait until the spill thread has
+    // brought RAM back under the budget. Real capture is paced, so the spill
+    // thread keeps up; the synthetic stream is far faster than real time, and
+    // when a segment write took longer than a fixed pause (a 50 ms sleep
+    // flaked: a 46 s clip instead of 60 s) RAM hit the 2x hard cap and the
+    // oldest GOPs were evicted by design. Waiting on the buffer's own state
+    // keeps the test independent of disk speed, like memory_limit.rs.
     let mut synth = Synth::new(1, 1_000_000);
     for chunk in 1..=30u64 {
         synth.run_frames(chunk * 120, |p| old.push(p)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            wait_for(Duration::from_secs(20), || old.stats().ram_bytes <= MIB),
+            "spilling did not catch up: {:?}",
+            old.stats()
+        );
     }
+    assert_eq!(
+        old.stats().dropped_gops,
+        0,
+        "footage was discarded before the snapshot: {:?}",
+        old.stats()
+    );
     assert!(
         wait_for(Duration::from_secs(10), || old.stats().disk_gops > 0),
         "nothing spilled: {:?}",
