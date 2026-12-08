@@ -584,7 +584,6 @@ impl ClipperWindow {
     /// Nothing quits now, so nothing is refused or saved here: the install
     /// follows a quit the user makes, after the normal shutdown, and a later
     /// restart request replaces this one.
-    #[expect(dead_code, reason = "the Settings button follows in the next commit")]
     pub(super) fn install_on_quit(&mut self, cx: &mut Context<Self>) {
         let UpdateState::Ready(update) = self.updates.state.clone() else {
             return;

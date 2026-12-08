@@ -129,6 +129,8 @@ const TAB_UPDATES: isize = 64;
 const TAB_UPDATE_DOWNLOAD: isize = TAB_UPDATES + 1;
 /// The update action button, last in the card.
 const TAB_UPDATE_ACTION: isize = TAB_UPDATES + 2;
+/// "Install When I Quit", right after the action button it sits next to.
+const TAB_UPDATE_ON_QUIT: isize = TAB_UPDATES + 3;
 
 // Tab ranges must not overlap: nav, 7 dropdowns, audio pair, notify toggles.
 const _: () = {
@@ -140,9 +142,11 @@ const _: () = {
     assert!(TAB_ACCENT_SWATCH + ACCENT_PRESETS.len() as isize <= TAB_ACCENT_INPUT);
     assert!(TAB_ADVANCED < TAB_DIAGNOSTICS);
     assert!(TAB_DIAGNOSTICS + 5 <= TAB_UPDATES);
-    // The update controls in page order: check, download, action button.
+    // The update controls in page order: check, download, action button,
+    // install on quit.
     assert!(TAB_UPDATES < TAB_UPDATE_DOWNLOAD);
     assert!(TAB_UPDATE_DOWNLOAD < TAB_UPDATE_ACTION);
+    assert!(TAB_UPDATE_ACTION < TAB_UPDATE_ON_QUIT);
 };
 
 /// Index of "General" in [`SECTIONS`]; its card holds the update controls.
@@ -2015,7 +2019,7 @@ impl ClipperWindow {
         let blocked = (action == Some(UpdateAction::Restart))
             .then(|| self.restart_blocked(cx))
             .flatten();
-        let button = action.map(|action| {
+        let action_button = action.map(|action| {
             let element = button(
                 t,
                 "settings-update-action",
@@ -2029,6 +2033,20 @@ impl ClipperWindow {
             // stale. The click checks again and reports the reason.
             activatable(element, t, TAB_UPDATE_ACTION, window, cx, |this, _, cx| {
                 this.run_update_action(cx)
+            })
+        });
+        // Offered next to the restart until chosen; the status then says so.
+        let on_quit = updates.quit_install_offered().then(|| {
+            let element = button(
+                t,
+                "settings-update-on-quit",
+                "Install When I Quit",
+                ButtonVariant::Secondary,
+                None,
+                true,
+            );
+            activatable(element, t, TAB_UPDATE_ON_QUIT, window, cx, |this, _, cx| {
+                this.install_on_quit(cx)
             })
         });
         div()
@@ -2058,7 +2076,8 @@ impl ClipperWindow {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .children(button)
+                    .children(action_button)
+                    .children(on_quit)
                     .child(if failed {
                         error_note(t, status)
                     } else {
@@ -2083,6 +2102,12 @@ impl ClipperWindow {
                 this.child(note(
                     t,
                     "Restarting clears the current Instant Replay buffer. Save a clip first if you need it.",
+                ))
+            })
+            .when(action == Some(UpdateAction::Restart), |this| {
+                this.child(note(
+                    t,
+                    "Closing the window keeps clipuh in the tray. Quit clipuh from the tray to install.",
                 ))
             })
             .children(blocked.map(|reason| note(t, reason)))
