@@ -145,7 +145,7 @@ pub(super) struct Updates {
     updater: Option<Updater>,
     install: InstallOnExit,
     pub(super) state: UpdateState,
-    /// Why the last "Restart and Update" was refused.
+    /// Why the last "Restart and Update" was refused, or the download failed.
     pub(super) notice: Option<SharedString>,
     _background: Option<Task<()>>,
 }
@@ -342,8 +342,11 @@ impl ClipperWindow {
             version,
             percent: 0,
         };
+        self.updates.notice = None;
         cx.notify();
         let (progress, percentages) = async_channel::bounded(4);
+        // The offer stays valid if the download fails, so keep it for a retry.
+        let offered = update.clone();
         let download = cx.background_spawn(async move {
             updater.download(&update, move |percent| {
                 // Dropped when the UI is behind; the next value catches up.
@@ -372,7 +375,9 @@ impl ClipperWindow {
                     }
                     Err(error) => {
                         log::error!("updates: download failed: {error}");
-                        UpdateState::Failed(format!("Could not download the update: {error}"))
+                        this.updates.notice =
+                            Some(format!("Could not download the update: {error}").into());
+                        UpdateState::Available(offered)
                     }
                 };
                 cx.notify();
