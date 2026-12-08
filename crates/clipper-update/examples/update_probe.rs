@@ -34,7 +34,7 @@ fn main() {
     if let Some(ready) = updater.downloaded() {
         // Reached only if a downloaded update was not installed on its own.
         say(format!("pending {}", ready.version()));
-        return match ready.install_after_exit() {
+        return match ready.install_after_exit(true) {
             Ok(()) => say(format!("installing {}", ready.version())),
             Err(error) => say(format!("install failed: {error}")),
         };

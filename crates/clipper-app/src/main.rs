@@ -63,11 +63,11 @@ fn offer_update_after_failed_start() {
     let installed = match updater.check() {
         Ok(Some(update)) if ask(update.version()) => updater
             .download(&update, |_| {})
-            .and_then(|ready| ready.install_after_exit()),
+            .and_then(|ready| ready.install_after_exit(true)),
         Ok(Some(_)) => Ok(()),
         // Offline, or the newest version is already downloaded.
         Ok(None) | Err(_) => match updater.downloaded() {
-            Some(ready) if ask(ready.version()) => ready.install_after_exit(),
+            Some(ready) if ask(ready.version()) => ready.install_after_exit(true),
             _ => Ok(()),
         },
     };
@@ -304,9 +304,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Only now: Velopack's updater waits just 60 seconds for this process,
     // and finalizing a recording above may take long.
-    let update_error = install_on_exit.take().and_then(|update| {
-        log::info!("installing version {}", update.version());
-        update.install_after_exit().err()
+    let update_error = install_on_exit.take().and_then(|requested| {
+        let restart = requested.restart;
+        log::info!(
+            "installing version {} (restart: {restart})",
+            requested.update.version()
+        );
+        requested.update.install_after_exit(restart).err()
     });
     if let Some(error) = &update_error {
         log::error!("the update could not be started: {error}");

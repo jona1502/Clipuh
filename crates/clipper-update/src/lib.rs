@@ -157,12 +157,14 @@ impl ReadyUpdate {
         &self.asset.Version
     }
 
-    /// Starts Velopack's updater, which waits for this process to exit,
-    /// installs the update and starts clipuh again. The caller must exit right
-    /// away: the updater gives up after 60 seconds.
-    pub fn install_after_exit(&self) -> Result<(), String> {
+    /// Starts Velopack's updater, which waits for this process to exit and
+    /// installs the update. With `restart` it then starts clipuh again;
+    /// without, the new version only runs the next time the user starts it.
+    /// The caller must exit right away: the updater gives up after 60
+    /// seconds.
+    pub fn install_after_exit(&self, restart: bool) -> Result<(), String> {
         self.manager
-            .wait_exit_then_apply_updates(&self.asset, false, true, Vec::<String>::new())
+            .wait_exit_then_apply_updates(&self.asset, false, restart, Vec::<String>::new())
             .map_err(|error| error.to_string())
     }
 }
@@ -170,16 +172,35 @@ impl ReadyUpdate {
 /// The update the user chose to install, handed from the UI to the end of
 /// `main`, where everything else has been shut down.
 #[derive(Clone, Default)]
-pub struct InstallOnExit(Arc<Mutex<Option<ReadyUpdate>>>);
+pub struct InstallOnExit(Arc<Mutex<Option<Requested>>>);
+
+/// An update the user chose to install, and whether clipuh starts again
+/// afterwards.
+#[derive(Clone)]
+pub struct Requested<U = ReadyUpdate> {
+    pub update: U,
+    pub restart: bool,
+}
 
 impl InstallOnExit {
+    /// Installs `update` after exit and starts clipuh again.
     pub fn request(&self, update: ReadyUpdate) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(update);
+        set(&self.0, update, true);
     }
 
-    pub fn take(&self) -> Option<ReadyUpdate> {
+    /// Installs `update` after exit and does not start clipuh again.
+    pub fn request_without_restart(&self, update: ReadyUpdate) {
+        set(&self.0, update, false);
+    }
+
+    pub fn take(&self) -> Option<Requested> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+}
+
+/// A later request replaces an earlier one, flag included.
+fn set<U>(slot: &Mutex<Option<Requested<U>>>, update: U, restart: bool) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Requested { update, restart });
 }
 
 #[cfg(test)]
@@ -212,6 +233,19 @@ mod tests {
             Err("offline".into())
         );
         assert!(with_timeout::<()>(wait, || panic!("expected by this test")).is_err());
+    }
+
+    #[test]
+    fn a_request_carries_its_restart_flag_and_the_last_one_wins() {
+        let slot = Mutex::new(None);
+        set(&slot, "1.0", false);
+        set(&slot, "2.0", true);
+        let taken = slot.lock().unwrap().take().unwrap();
+        assert_eq!((taken.update, taken.restart), ("2.0", true));
+        set(&slot, "3.0", false);
+        let taken = slot.lock().unwrap().take().unwrap();
+        assert_eq!((taken.update, taken.restart), ("3.0", false));
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
