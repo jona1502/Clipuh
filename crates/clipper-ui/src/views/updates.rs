@@ -35,13 +35,9 @@ pub(super) enum UpdateState {
 }
 
 impl UpdateState {
-    /// A check would not replace an offer or interrupt a running step.
-    fn can_check(&self) -> bool {
-        matches!(self, Self::Idle | Self::UpToDate | Self::Failed(_))
-    }
-
     /// The plain data the Settings texts and buttons are derived from.
-    fn view(&self, last: Option<CheckAge>) -> UpdateView {
+    /// `download_failed`: the offer could not be downloaded, so it may be stale.
+    fn view(&self, last: Option<CheckAge>, download_failed: bool) -> UpdateView {
         match self {
             Self::Idle => UpdateView::Idle {
                 last_failed: last.is_some_and(|last| last.failed),
@@ -52,6 +48,7 @@ impl UpdateState {
             },
             Self::Available(update) => UpdateView::Available {
                 version: update.version().to_owned(),
+                download_failed,
             },
             Self::Downloading { version, percent } => UpdateView::Downloading {
                 version: version.clone(),
@@ -89,8 +86,11 @@ pub(super) enum UpdateView {
     UpToDate {
         checked: Option<Duration>,
     },
+    /// `download_failed`: the last download of it failed. The release may be
+    /// gone, so only a fresh check is offered until it is found again.
     Available {
         version: String,
+        download_failed: bool,
     },
     Downloading {
         version: String,
@@ -118,7 +118,7 @@ impl UpdateView {
     /// The version being offered, downloaded or waiting for the restart.
     fn target_version(&self) -> Option<&str> {
         match self {
-            Self::Available { version }
+            Self::Available { version, .. }
             | Self::Downloading { version, .. }
             | Self::Ready { version } => Some(version),
             _ => None,
@@ -173,7 +173,7 @@ fn status_line(view: &UpdateView) -> String {
             format!("clipuh is up to date (checked {})", ago(*elapsed))
         }
         UpdateView::UpToDate { checked: None } => "clipuh is up to date".into(),
-        UpdateView::Available { version } => format!("Version {version} is available"),
+        UpdateView::Available { version, .. } => format!("Version {version} is available"),
         UpdateView::Downloading { version, percent } => {
             format!("Downloading version {version}… {percent}%")
         }
@@ -183,8 +183,14 @@ fn status_line(view: &UpdateView) -> String {
 }
 
 /// The step offered for `view`, `None` while one is running or impossible.
+/// After a failed download the offer may be stale (a pulled release), so a
+/// check is offered instead; it brings the download back if the offer holds.
 fn action_for(view: &UpdateView) -> Option<UpdateAction> {
     match view {
+        UpdateView::Available {
+            download_failed: true,
+            ..
+        } => Some(UpdateAction::Check),
         UpdateView::Available { .. } => Some(UpdateAction::Download),
         UpdateView::Ready { .. } => Some(UpdateAction::Restart),
         UpdateView::Idle { .. } | UpdateView::UpToDate { .. } | UpdateView::Failed(_) => {
@@ -200,6 +206,39 @@ fn action_for(view: &UpdateView) -> Option<UpdateAction> {
 /// part of this.
 fn should_auto_download(manual: bool, setting: bool, view: &UpdateView) -> bool {
     !manual && setting && matches!(view, UpdateView::Available { .. })
+}
+
+/// What a finished check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckOutcome {
+    UpToDate,
+    Found,
+    Failed,
+}
+
+/// What a finished check does to the state. `had_offer`: the check started
+/// from an offer whose download failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterCheck {
+    UpToDate,
+    /// Take the newly found update as the offer.
+    Offer,
+    /// The check failed, so the earlier offer stays and may be tried again.
+    KeepOffer,
+    /// A background check failed (often just no connection).
+    Idle,
+    /// The user asked for the check and it failed.
+    Failed,
+}
+
+fn after_check(manual: bool, outcome: CheckOutcome, had_offer: bool) -> AfterCheck {
+    match outcome {
+        CheckOutcome::UpToDate => AfterCheck::UpToDate,
+        CheckOutcome::Found => AfterCheck::Offer,
+        CheckOutcome::Failed if had_offer => AfterCheck::KeepOffer,
+        CheckOutcome::Failed if manual => AfterCheck::Failed,
+        CheckOutcome::Failed => AfterCheck::Idle,
+    }
 }
 
 /// The next step the user can start, shown as the button in Settings.
@@ -242,8 +281,16 @@ impl Updates {
         if self.updater.is_none() {
             return UpdateView::Unsupported;
         }
-        self.state
-            .view(self.last_check.map(|last| last.age(Instant::now())))
+        self.state.view(
+            self.last_check.map(|last| last.age(Instant::now())),
+            self.notice.is_some(),
+        )
+    }
+
+    /// A check would not interrupt a running step. An offer is only checked
+    /// again after its download failed, see [`action_for`].
+    fn can_check(&self) -> bool {
+        self.action() == Some(UpdateAction::Check)
     }
 
     /// The newer version, from the offer until the restart.
@@ -336,7 +383,7 @@ impl ClipperWindow {
                 .await;
             let restored = this.update(cx, |this, cx| {
                 if let Some(update) = downloaded
-                    && this.updates.state.can_check()
+                    && this.updates.can_check()
                 {
                     this.updates.state = UpdateState::Ready(update);
                     cx.notify();
@@ -365,7 +412,7 @@ impl ClipperWindow {
     /// instead of waiting for the next interval; turning them off cancels
     /// nothing that is already running.
     pub(super) fn automatic_checks_changed(&mut self, on: bool, cx: &mut Context<Self>) {
-        if on && self.updates.state.can_check() {
+        if on && self.updates.can_check() {
             self.check_for_updates(false, cx);
         }
     }
@@ -394,11 +441,14 @@ impl ClipperWindow {
         let Some(updater) = self.updates.updater.clone() else {
             return;
         };
-        if !self.updates.state.can_check() {
+        if !self.updates.can_check() {
             return;
         }
+        // A check from an offer must not lose it when the check itself fails.
+        let previous = self.updates.state.clone();
+        let previous_notice = self.updates.notice.take();
+        let had_offer = matches!(previous, UpdateState::Available(_));
         self.updates.state = UpdateState::Checking;
-        self.updates.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { updater.check() }).await;
@@ -407,24 +457,46 @@ impl ClipperWindow {
                     at: Instant::now(),
                     failed: result.is_err(),
                 });
-                this.updates.state = match result {
-                    Ok(None) => UpdateState::UpToDate,
-                    Ok(Some(update)) => {
-                        log::info!("updates: version {} is available", update.version());
-                        if !manual {
-                            this.announce_update(update.version(), cx);
-                        }
-                        UpdateState::Available(update)
-                    }
-                    Err(error) => {
-                        log::warn!("updates: check failed: {error}");
-                        if manual {
-                            UpdateState::Failed(format!("Could not check for updates: {error}"))
-                        } else {
-                            UpdateState::Idle
-                        }
-                    }
+                let outcome = match &result {
+                    Ok(None) => CheckOutcome::UpToDate,
+                    Ok(Some(_)) => CheckOutcome::Found,
+                    Err(_) => CheckOutcome::Failed,
                 };
+                let next = after_check(manual, outcome, had_offer);
+                let (found, error) = match result {
+                    Ok(found) => (found, String::new()),
+                    Err(error) => (None, error),
+                };
+                match next {
+                    AfterCheck::UpToDate => this.updates.state = UpdateState::UpToDate,
+                    AfterCheck::Offer => {
+                        if let Some(update) = found {
+                            log::info!("updates: version {} is available", update.version());
+                            if !manual {
+                                this.announce_update(update.version(), cx);
+                            }
+                            this.updates.state = UpdateState::Available(update);
+                        }
+                    }
+                    AfterCheck::KeepOffer => {
+                        log::warn!("updates: check failed: {error}");
+                        this.updates.state = previous;
+                        this.updates.notice = if manual {
+                            Some(format!("Could not check for updates: {error}").into())
+                        } else {
+                            previous_notice
+                        };
+                    }
+                    AfterCheck::Idle => {
+                        log::warn!("updates: check failed: {error}");
+                        this.updates.state = UpdateState::Idle;
+                    }
+                    AfterCheck::Failed => {
+                        log::warn!("updates: check failed: {error}");
+                        this.updates.state =
+                            UpdateState::Failed(format!("Could not check for updates: {error}"));
+                    }
+                }
                 if should_auto_download(
                     manual,
                     this.config.app.auto_download_updates,
@@ -594,22 +666,54 @@ mod tests {
 
     #[test]
     fn a_check_never_interrupts_a_running_step() {
-        assert!(UpdateState::Idle.can_check());
-        assert!(UpdateState::UpToDate.can_check());
-        assert!(UpdateState::Failed("offline".into()).can_check());
-        assert!(!UpdateState::Checking.can_check());
+        let checks =
+            |state: UpdateState| action_for(&state.view(None, false)) == Some(UpdateAction::Check);
+        assert!(checks(UpdateState::Idle));
+        assert!(checks(UpdateState::UpToDate));
+        assert!(checks(UpdateState::Failed("offline".into())));
+        assert!(!checks(UpdateState::Checking));
         let downloading = UpdateState::Downloading {
             version: "1.0.0".into(),
             percent: 10,
         };
-        assert!(!downloading.can_check());
+        assert!(!checks(downloading.clone()));
         assert_eq!(downloading.offered_version(), None);
     }
 
     fn available() -> UpdateView {
         UpdateView::Available {
             version: "1.2.0".into(),
+            download_failed: false,
         }
+    }
+
+    fn stale() -> UpdateView {
+        UpdateView::Available {
+            version: "1.2.0".into(),
+            download_failed: true,
+        }
+    }
+
+    #[test]
+    fn a_failed_download_offers_a_fresh_check_instead() {
+        assert_eq!(action_for(&available()), Some(UpdateAction::Download));
+        assert_eq!(action_for(&stale()), Some(UpdateAction::Check));
+        // The offer is still named while it is checked again.
+        assert_eq!(status_line(&stale()), "Version 1.2.0 is available");
+        assert_eq!(stale().target_version(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn a_failed_check_keeps_the_offer_it_started_from() {
+        use CheckOutcome::*;
+        for manual in [false, true] {
+            assert_eq!(after_check(manual, Failed, true), AfterCheck::KeepOffer);
+            assert_eq!(after_check(manual, Found, true), AfterCheck::Offer);
+            // A pulled release: the offer is gone.
+            assert_eq!(after_check(manual, UpToDate, true), AfterCheck::UpToDate);
+        }
+        assert_eq!(after_check(false, Failed, false), AfterCheck::Idle);
+        assert_eq!(after_check(true, Failed, false), AfterCheck::Failed);
     }
 
     #[test]
@@ -679,11 +783,11 @@ mod tests {
     #[test]
     fn the_state_maps_to_its_view() {
         assert_eq!(
-            UpdateState::Idle.view(None),
+            UpdateState::Idle.view(None, false),
             UpdateView::Idle { last_failed: false }
         );
         assert_eq!(
-            UpdateState::UpToDate.view(None),
+            UpdateState::UpToDate.view(None, false),
             UpdateView::UpToDate { checked: None }
         );
         assert_eq!(
@@ -691,14 +795,14 @@ mod tests {
                 version: "1.2.0".into(),
                 percent: 7
             }
-            .view(None),
+            .view(None, false),
             UpdateView::Downloading {
                 version: "1.2.0".into(),
                 percent: 7
             }
         );
         assert_eq!(
-            UpdateState::Failed("offline".into()).view(None),
+            UpdateState::Failed("offline".into()).view(None, false),
             UpdateView::Failed("offline".into())
         );
     }
@@ -720,15 +824,15 @@ mod tests {
         let failed = Some(CheckAge { ago, failed: true });
         let fine = Some(CheckAge { ago, failed: false });
         assert_eq!(
-            UpdateState::Idle.view(failed),
+            UpdateState::Idle.view(failed, false),
             UpdateView::Idle { last_failed: true }
         );
         assert_eq!(
-            UpdateState::Idle.view(fine),
+            UpdateState::Idle.view(fine, false),
             UpdateView::Idle { last_failed: false }
         );
         assert_eq!(
-            UpdateState::UpToDate.view(fine),
+            UpdateState::UpToDate.view(fine, false),
             UpdateView::UpToDate { checked: Some(ago) }
         );
     }
