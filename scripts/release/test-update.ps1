@@ -112,7 +112,7 @@ try {
     # A restart would follow right after the install; give it time to show up.
     Start-Sleep -Seconds 5
     Assert-Log $expectedQuiet
-    if ((Get-RunningProbes $quiet).Count -ne 0) { throw 'the app was started again after the update' }
+    if (@(Get-RunningProbes $quiet).Count -ne 0) { throw 'the app was started again after the update' }
     # The installed version starts normally and has nothing left to install.
     Invoke-Probe $quiet
     $expectedQuiet += 'started 0.0.2', 'up to date'
