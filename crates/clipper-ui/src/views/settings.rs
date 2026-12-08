@@ -125,6 +125,10 @@ const TAB_ADVANCED: isize = 58;
 const TAB_DIAGNOSTICS: isize = 59;
 /// Update controls (automatic check, action button) on the General card.
 const TAB_UPDATES: isize = 64;
+/// "Download updates automatically", under the automatic check.
+const TAB_UPDATE_DOWNLOAD: isize = TAB_UPDATES + 1;
+/// The update action button, last in the card.
+const TAB_UPDATE_ACTION: isize = TAB_UPDATES + 2;
 
 // Tab ranges must not overlap: nav, 7 dropdowns, audio pair, notify toggles.
 const _: () = {
@@ -136,6 +140,9 @@ const _: () = {
     assert!(TAB_ACCENT_SWATCH + ACCENT_PRESETS.len() as isize <= TAB_ACCENT_INPUT);
     assert!(TAB_ADVANCED < TAB_DIAGNOSTICS);
     assert!(TAB_DIAGNOSTICS + 5 <= TAB_UPDATES);
+    // The update controls in page order: check, download, action button.
+    assert!(TAB_UPDATES < TAB_UPDATE_DOWNLOAD);
+    assert!(TAB_UPDATE_DOWNLOAD < TAB_UPDATE_ACTION);
 };
 
 /// Index of "General" in [`SECTIONS`]; its card holds the update controls.
@@ -1973,7 +1980,7 @@ impl ClipperWindow {
             t,
             "settings-update-check",
             "Check for updates automatically",
-            Some("Asks GitHub for new versions. Downloads and installs only when you choose to."),
+            Some("Asks GitHub for new versions. Nothing is installed without your click."),
             self.config.app.check_for_updates,
             supported,
             TAB_UPDATES,
@@ -1985,6 +1992,25 @@ impl ClipperWindow {
                 this.automatic_checks_changed(on, cx);
             },
         );
+        // Needs the check to run on its own, and an installation that can update.
+        let download = (supported && self.config.app.check_for_updates).then(|| {
+            checkbox(
+                t,
+                "settings-update-download",
+                "Download updates automatically",
+                Some("Installing still needs your click."),
+                self.config.app.auto_download_updates,
+                true,
+                TAB_UPDATE_DOWNLOAD,
+                window,
+                cx,
+                |this, on, cx| {
+                    this.config.app.auto_download_updates = on;
+                    this.persist_config(cx);
+                    this.automatic_download_changed(on, cx);
+                },
+            )
+        });
         // Only a restart can be blocked, by what clipuh is busy with.
         let blocked = (action == Some(UpdateAction::Restart))
             .then(|| self.restart_blocked(cx))
@@ -2002,7 +2028,7 @@ impl ClipperWindow {
             if blocked.is_some() {
                 return element;
             }
-            activatable(element, t, TAB_UPDATES + 1, window, cx, |this, _, cx| {
+            activatable(element, t, TAB_UPDATE_ACTION, window, cx, |this, _, cx| {
                 this.run_update_action(cx)
             })
         });
@@ -2027,6 +2053,7 @@ impl ClipperWindow {
                     .map(|version| row(t, "Available Version", field(t, version))),
             )
             .child(automatic)
+            .children(download)
             .child(
                 div()
                     .flex()

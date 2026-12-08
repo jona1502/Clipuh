@@ -369,6 +369,14 @@ impl ClipperWindow {
         }
     }
 
+    /// Called after the download setting changed. An update that is already
+    /// offered is downloaded at once; turning it off cancels nothing.
+    pub(super) fn automatic_download_changed(&mut self, on: bool, cx: &mut Context<Self>) {
+        if should_auto_download(false, on, &self.updates.view()) {
+            self.download_update(cx);
+        }
+    }
+
     /// Runs the step the Settings button currently offers.
     pub(super) fn run_update_action(&mut self, cx: &mut Context<Self>) {
         match self.updates.action() {
