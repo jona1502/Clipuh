@@ -1,7 +1,8 @@
 //! App updates: background checks, the download, and the restart into the new
-//! version. Only the check runs on its own (and can be turned off); download
-//! and restart are always the user's click. The restart is refused while it
-//! would interrupt work, see [`restart_blocker`].
+//! version. The check runs on its own (and can be turned off), and the download
+//! only follows it when the user turned that on, see [`should_auto_download`].
+//! The restart is always the user's click. It is refused while it would
+//! interrupt work, see [`restart_blocker`].
 
 use std::time::{Duration, Instant};
 
@@ -190,6 +191,14 @@ fn action_for(view: &UpdateView) -> Option<UpdateAction> {
         }
         UpdateView::Unsupported | UpdateView::Checking | UpdateView::Downloading { .. } => None,
     }
+}
+
+/// Whether a finished check should start the download by itself: only a
+/// background check (the user did not ask), with the setting on, that found an
+/// update on an installation that can update itself. The restart is never
+/// part of this.
+fn should_auto_download(manual: bool, setting: bool, view: &UpdateView) -> bool {
+    !manual && setting && matches!(view, UpdateView::Available { .. })
 }
 
 /// The next step the user can start, shown as the button in Settings.
@@ -407,6 +416,13 @@ impl ClipperWindow {
                         }
                     }
                 };
+                if should_auto_download(
+                    manual,
+                    this.config.app.auto_download_updates,
+                    &this.updates.view(),
+                ) {
+                    this.download_update(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -751,6 +767,31 @@ mod tests {
         assert_eq!(available().progress(), None);
         assert_eq!(UpdateView::Checking.progress(), None);
         assert_eq!(Updates::default().progress(), None);
+    }
+
+    #[test]
+    fn only_a_background_check_with_the_setting_on_downloads() {
+        let ready = UpdateView::Ready {
+            version: "1.2.0".into(),
+        };
+        // Offered, setting on, background check: the only yes.
+        assert!(should_auto_download(false, true, &available()));
+        // The user asked for the check themselves.
+        assert!(!should_auto_download(true, true, &available()));
+        // Setting off.
+        assert!(!should_auto_download(false, false, &available()));
+        assert!(!should_auto_download(true, false, &available()));
+        // Nothing to download, or this copy cannot update itself.
+        for view in [
+            UpdateView::Unsupported,
+            UpdateView::Idle { last_failed: true },
+            UpdateView::UpToDate { checked: None },
+            UpdateView::Checking,
+            ready,
+            UpdateView::Failed("offline".into()),
+        ] {
+            assert!(!should_auto_download(false, true, &view));
+        }
     }
 
     #[test]
