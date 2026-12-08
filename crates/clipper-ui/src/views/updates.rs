@@ -241,6 +241,13 @@ fn after_check(manual: bool, outcome: CheckOutcome, had_offer: bool) -> AfterChe
     }
 }
 
+/// Whether a finished check may tell the user or start the download: only a
+/// background check does, and not when the user turned the checks off while
+/// it ran. A manual check shows its result in Settings.
+fn may_follow_up(manual: bool, checks_on: bool) -> bool {
+    !manual && checks_on
+}
+
 /// The next step the user can start, shown as the button in Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UpdateAction {
@@ -463,6 +470,8 @@ impl ClipperWindow {
                     Err(_) => CheckOutcome::Failed,
                 };
                 let next = after_check(manual, outcome, had_offer);
+                // Read now: the user may have turned the checks off meanwhile.
+                let follow_up = may_follow_up(manual, this.config.app.check_for_updates);
                 let (found, error) = match result {
                     Ok(found) => (found, String::new()),
                     Err(error) => (None, error),
@@ -472,7 +481,7 @@ impl ClipperWindow {
                     AfterCheck::Offer => {
                         if let Some(update) = found {
                             log::info!("updates: version {} is available", update.version());
-                            if !manual {
+                            if follow_up {
                                 this.announce_update(update.version(), cx);
                             }
                             this.updates.state = UpdateState::Available(update);
@@ -497,11 +506,14 @@ impl ClipperWindow {
                             UpdateState::Failed(format!("Could not check for updates: {error}"));
                     }
                 }
-                if should_auto_download(
-                    manual,
-                    this.config.app.auto_download_updates,
-                    &this.updates.view(),
-                ) {
+                if next == AfterCheck::Offer
+                    && follow_up
+                    && should_auto_download(
+                        manual,
+                        this.config.app.auto_download_updates,
+                        &this.updates.view(),
+                    )
+                {
                     this.download_update(cx);
                 }
                 cx.notify();
@@ -905,6 +917,15 @@ mod tests {
         ] {
             assert!(!should_auto_download(false, true, &view));
         }
+    }
+
+    #[test]
+    fn a_check_turned_off_meanwhile_stays_quiet() {
+        assert!(may_follow_up(false, true));
+        assert!(!may_follow_up(false, false));
+        // The user asked: the result is shown in Settings, not announced.
+        assert!(!may_follow_up(true, true));
+        assert!(!may_follow_up(true, false));
     }
 
     #[test]
