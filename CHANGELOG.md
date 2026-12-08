@@ -26,6 +26,8 @@ process: [docs/versioning.md](docs/versioning.md).
   - Portable and development copies explain why they cannot update themselves.
   - New optional setting "Download updates automatically" (off by default). It only
     downloads; installing still needs a click.
+  - New "Install When I Quit" button for a downloaded update: it installs when you quit
+    clipuh from the tray, without restarting it. Closing the window does not quit.
 
 ### Fixed
 
