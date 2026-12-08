@@ -30,6 +30,10 @@ $work = Join-Path ([System.IO.Path]::GetTempPath()) "clipuh-update-test-$([guid]
 $feed = Join-Path $work 'feed'
 $log = Join-Path $work 'probe.log'
 New-Item -ItemType Directory -Path $feed -Force | Out-Null
+# Process.Path is long form; expand any 8.3 short segments so prefix checks match.
+$work = [System.IO.Path]::GetFullPath($work)
+$feed = Join-Path $work 'feed'
+$log = Join-Path $work 'probe.log'
 
 function New-ProbePackage([string]$Version) {
     $stage = Join-Path $work "stage-$Version"
