@@ -136,7 +136,7 @@ dotnet tool install --global vpk --version 1.2.161
 pwsh scripts/release/test-update.ps1
 ```
 
-It does not cover the installer, the uninstaller, GitHub as the source or clipuh itself.
+It covers installing with and without a restart afterwards, and a damaged package. It does not cover the installer, the uninstaller, GitHub as the source or clipuh itself.
 Before the first stable release with updates, publish two prereleases (for example
 `v0.2.0-rc.1` and `v0.2.0-rc.2`) and, on a test machine, install the first, update to the
 second, check the settings, clips and sign-in entry, try an update during a recording, and

@@ -3,7 +3,8 @@
 //! `vpk` and lets the old version update itself from a local folder.
 //!
 //! Reads the release folder (or URL) from `CLIPUH_PROBE_FEED` and appends what it does
-//! to the file in `CLIPUH_PROBE_LOG`.
+//! to the file in `CLIPUH_PROBE_LOG`. With `--no-restart`, a downloaded update is
+//! installed without starting the app again.
 
 #[cfg(windows)]
 fn main() {
@@ -34,8 +35,10 @@ fn main() {
     if let Some(ready) = updater.downloaded() {
         // Reached only if a downloaded update was not installed on its own.
         say(format!("pending {}", ready.version()));
-        return match ready.install_after_exit(true) {
-            Ok(()) => say(format!("installing {}", ready.version())),
+        let restart = !std::env::args().any(|argument| argument == "--no-restart");
+        return match ready.install_after_exit(restart) {
+            Ok(()) if restart => say(format!("installing {}", ready.version())),
+            Ok(()) => say(format!("installing {} without restart", ready.version())),
             Err(error) => say(format!("install failed: {error}")),
         };
     }

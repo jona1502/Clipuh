@@ -8,6 +8,8 @@
 # network are not touched. Checks that
 #   - a downloaded update is not installed by just starting the app again,
 #   - once requested, it is installed after the app exits, which then restarts,
+#   - once requested without a restart, it is installed after the app exits and
+#     the app is not started again,
 #   - a package that does not match the feed's checksum is refused.
 param([string]$Vpk = 'vpk')
 $ErrorActionPreference = 'Stop'
@@ -44,8 +46,20 @@ function New-ProbePackage([string]$Version) {
 
 function Read-ProbeLog { if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log) } else { @() } }
 
-function Invoke-Probe([string]$App) {
-    Start-Process -FilePath (Join-Path $App 'current/update_probe.exe') -Wait -WindowStyle Hidden
+function Invoke-Probe([string]$App, [string[]]$ProbeArguments = @()) {
+    $start = @{ FilePath = (Join-Path $App 'current/update_probe.exe'); Wait = $true; WindowStyle = 'Hidden' }
+    if ($ProbeArguments.Count -gt 0) { $start.ArgumentList = $ProbeArguments }
+    Start-Process @start
+}
+
+# The version of the files in the app's current folder, or '' while the updater swaps them.
+function Get-InstalledVersion([string]$App) {
+    try { (Get-Content -LiteralPath (Join-Path $App 'current/probe-version.txt') -ErrorAction Stop).Trim() } catch { '' }
+}
+
+function Get-RunningProbes([string]$App) {
+    @(Get-Process -Name update_probe -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($App, [System.StringComparison]::OrdinalIgnoreCase) })
 }
 
 function Assert-Log([string[]]$Expected) {
@@ -61,8 +75,9 @@ try {
     $new = New-ProbePackage '0.0.2'
     Copy-Item -Path (Join-Path $new '*.nupkg'), (Join-Path $new 'releases.win.json') -Destination $feed
     $app = Join-Path $work 'app'
+    $quiet = Join-Path $work 'app-no-restart'
     $tampered = Join-Path $work 'app-tampered'
-    foreach ($dir in $app, $tampered) {
+    foreach ($dir in $app, $quiet, $tampered) {
         Expand-Archive -LiteralPath (Join-Path $old 'ClipuhUpdateProbe-win-Portable.zip') -DestinationPath $dir
     }
     $env:CLIPUH_PROBE_FEED = $feed
@@ -81,6 +96,28 @@ try {
     }
     Assert-Log $expected
 
+    # Installing without a restart: the new version is in place, but nothing starts it.
+    Remove-Item -LiteralPath $log
+    Invoke-Probe $quiet
+    $expectedQuiet = @('started 0.0.1', 'downloaded 0.0.2')
+    Assert-Log $expectedQuiet
+    Invoke-Probe $quiet '--no-restart'
+    $expectedQuiet += 'started 0.0.1', 'pending 0.0.2', 'installing 0.0.2 without restart'
+    Assert-Log $expectedQuiet
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-InstalledVersion $quiet) -ne '0.0.2' -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if ((Get-InstalledVersion $quiet) -ne '0.0.2') { throw 'the update was not installed without a restart' }
+    # A restart would follow right after the install; give it time to show up.
+    Start-Sleep -Seconds 5
+    Assert-Log $expectedQuiet
+    if ((Get-RunningProbes $quiet).Count -ne 0) { throw 'the app was started again after the update' }
+    # The installed version starts normally and has nothing left to install.
+    Invoke-Probe $quiet
+    $expectedQuiet += 'started 0.0.2', 'up to date'
+    Assert-Log $expectedQuiet
+
     # Same size, other content: only the checksum can tell.
     Remove-Item -LiteralPath $log
     $package = (Get-Item (Join-Path $feed '*-full.nupkg')).FullName
@@ -94,7 +131,7 @@ try {
         throw "the damaged package was not refused:`n$($refused -join "`n")"
     }
     $passed = $true
-    Write-Host "Update test passed:`n$($expected -join "`n")`n$($refused -join "`n")"
+    Write-Host "Update test passed:`n$($expected -join "`n")`n$($expectedQuiet -join "`n")`n$($refused -join "`n")"
 } finally {
     Remove-Item Env:CLIPUH_PROBE_FEED, Env:CLIPUH_PROBE_LOG -ErrorAction SilentlyContinue
     if ($passed) {
