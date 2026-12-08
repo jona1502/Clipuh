@@ -16,14 +16,16 @@ process: [docs/versioning.md](docs/versioning.md).
   does not update itself. Uninstall a 0.1.1 that was installed with its setup first.
 - Settings > General update controls:
   - Turning on "Check for updates automatically" checks right away.
-  - Shows when updates were last checked, and says so when a background check failed.
+  - Shows how long ago updates were checked once clipuh is up to date, and says
+    "Last check failed. Try again." when a background check failed and nothing else
+    is going on.
   - Shows the available version and a progress bar while an update downloads.
   - A failed download keeps the offered update, so retrying is one click.
-  - "Restart and Update" is disabled up front, with the reason, while a recording,
-    clip save or export is running.
+  - "Restart and Update" is dimmed up front, with the reason, while a recording,
+    clip save or export is running; clicking it checks again.
   - Portable and development copies explain why they cannot update themselves.
-  - New optional setting "Download updates automatically" (off by default). Installing
-    still needs a click.
+  - New optional setting "Download updates automatically" (off by default). It only
+    downloads; installing still needs a click.
 
 ### Fixed
 
