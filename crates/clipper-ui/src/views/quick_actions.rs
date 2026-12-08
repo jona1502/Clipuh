@@ -82,6 +82,11 @@ pub(crate) fn save_unavailable(recording: &RecordingState) -> Option<&'static st
     }
 }
 
+/// Whether closing the main window hides it in the tray instead of quitting.
+pub(super) fn closes_to_tray(tray_icon: bool, minimize_to_tray: bool) -> bool {
+    tray_icon && minimize_to_tray
+}
+
 /// The tray's view of the authoritative app state.
 pub(crate) fn tray_state(recording: &RecordingState, has_recent_clip: bool) -> TrayMenuState {
     let replay = match recording.replay.phase {
@@ -249,7 +254,8 @@ impl ClipperWindow {
 
     /// With the tray running and `app.minimize_to_tray` on, closing the main
     /// window hides it instead of quitting; replay keeps running. The setting
-    /// is read at close time, so a Settings change applies immediately.
+    /// is read at close time, so a Settings change applies immediately, see
+    /// [`closes_to_tray`].
     pub(super) fn close_to_tray(hwnd: isize, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -257,7 +263,7 @@ impl ClipperWindow {
                 return true;
             };
             let app = &this.read(cx).config.app;
-            if !(app.tray_icon && app.minimize_to_tray) {
+            if !closes_to_tray(app.tray_icon, app.minimize_to_tray) {
                 return true;
             }
             tray::hide_window(hwnd);
@@ -516,6 +522,14 @@ mod tests {
             encoder: "test".into(),
         });
         s
+    }
+
+    #[test]
+    fn closing_hides_only_with_the_tray_and_its_setting_on() {
+        assert!(closes_to_tray(true, true));
+        assert!(!closes_to_tray(true, false));
+        assert!(!closes_to_tray(false, true));
+        assert!(!closes_to_tray(false, false));
     }
 
     #[test]

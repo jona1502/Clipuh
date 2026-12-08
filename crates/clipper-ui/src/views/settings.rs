@@ -24,7 +24,8 @@ use gpui::{
     px, relative,
 };
 
-use super::updates::{UpdateAction, UpdateState};
+use super::quick_actions::closes_to_tray;
+use super::updates::{UpdateAction, UpdateState, quit_install_note};
 use super::{
     CaptureMenu, ClipperWindow, Confirm, Dismiss, HOTKEY_CONTEXT, Page, SelectNext, SelectPrevious,
 };
@@ -2105,9 +2106,10 @@ impl ClipperWindow {
                 ))
             })
             .when(action == Some(UpdateAction::Restart), |this| {
+                let app = &self.config.app;
                 this.child(note(
                     t,
-                    "Closing the window keeps clipuh in the tray. Quit clipuh from the tray to install.",
+                    quit_install_note(closes_to_tray(app.tray_icon, app.minimize_to_tray)),
                 ))
             })
             .children(blocked.map(|reason| note(t, reason)))

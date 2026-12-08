@@ -231,6 +231,17 @@ fn quit_install_offered(view: &UpdateView) -> bool {
     matches!(view, UpdateView::Ready { on_quit: false, .. })
 }
 
+/// What tells the user how a downloaded update installs on quit. Closing the
+/// window only quits when it does not hide to the tray (`closes_to_tray`);
+/// Ctrl+Q always quits.
+pub(super) fn quit_install_note(closes_to_tray: bool) -> &'static str {
+    if closes_to_tray {
+        "It installs when you quit clipuh. Closing the window keeps clipuh in the tray, so quit it from the tray."
+    } else {
+        "It installs when you quit clipuh."
+    }
+}
+
 /// Whether a finished check should start the download by itself: only a
 /// background check (the user did not ask), with the setting on, that found an
 /// update on an installation that can update itself. The restart is never
@@ -848,6 +859,15 @@ mod tests {
             assert!(notice.visible(false));
             assert!(notice.visible(true));
         }
+    }
+
+    #[test]
+    fn the_quit_note_mentions_the_tray_only_when_closing_keeps_clipuh_running() {
+        assert!(quit_install_note(true).contains("tray"));
+        assert_eq!(
+            quit_install_note(false),
+            "It installs when you quit clipuh."
+        );
     }
 
     #[test]

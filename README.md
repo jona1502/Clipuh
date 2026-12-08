@@ -112,7 +112,8 @@ may warn on first start.
 clipuh asks GitHub for new versions (you can turn this off in Settings → General) and
 downloads and installs one only when you choose to (it can also download them in the
 background, but installing still needs a click). A downloaded update installs either with
-a restart or when you quit clipuh from the tray. It does not restart for an update while
+a restart or when you quit clipuh (while clipuh minimises to the tray, the default,
+closing the window does not quit it, so use the tray). It does not restart for an update while
 it is recording, saving or exporting. The portable ZIP does not update itself.
 
 **Coming from 0.1.1:** if you installed it with its setup, uninstall it in the Windows
