@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-app"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "clipper-core",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-audio"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "clipper-core",
  "rtrb",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-capture"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "clipper-core",
  "clipper-platform",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-core"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "serde",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-diagnostics"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "flexi_logger",
  "log",
@@ -760,11 +760,11 @@ dependencies = [
 
 [[package]]
 name = "clipper-editor"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 
 [[package]]
 name = "clipper-encoder"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "clipper-core",
  "clipper-platform",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-media"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "clipper-editor",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-platform"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "clipper-core",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-recorder"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "clipper-audio",
@@ -814,14 +814,14 @@ dependencies = [
 
 [[package]]
 name = "clipper-replay"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "windows 0.61.3",
 ]
 
 [[package]]
 name = "clipper-storage"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "clipper-core",
  "clipper-encoder",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-ui"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
  "clipper-audio",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "clipper-update"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "log",
  "semver",
