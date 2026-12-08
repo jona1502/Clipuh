@@ -123,6 +123,14 @@ impl UpdateView {
             _ => None,
         }
     }
+
+    /// Download progress in percent, only while downloading.
+    fn progress(&self) -> Option<u8> {
+        match self {
+            Self::Downloading { percent, .. } => Some((*percent).min(100)),
+            _ => None,
+        }
+    }
 }
 
 /// When the last check finished and whether it failed.
@@ -231,6 +239,11 @@ impl Updates {
     /// The newer version, from the offer until the restart.
     pub(super) fn target_version(&self) -> Option<String> {
         self.view().target_version().map(str::to_owned)
+    }
+
+    /// Download progress in percent while a download runs.
+    pub(super) fn progress(&self) -> Option<u8> {
+        self.view().progress()
     }
 
     pub(super) fn action(&self) -> Option<UpdateAction> {
@@ -719,6 +732,20 @@ mod tests {
         );
         assert_eq!(version(UpdateView::Checking), None);
         assert_eq!(version(UpdateView::Failed("offline".into())), None);
+    }
+
+    #[test]
+    fn progress_exists_only_while_downloading() {
+        let downloading = |percent| UpdateView::Downloading {
+            version: "1.2.0".into(),
+            percent,
+        };
+        assert_eq!(downloading(0).progress(), Some(0));
+        assert_eq!(downloading(42).progress(), Some(42));
+        assert_eq!(downloading(250).progress(), Some(100));
+        assert_eq!(available().progress(), None);
+        assert_eq!(UpdateView::Checking.progress(), None);
+        assert_eq!(Updates::default().progress(), None);
     }
 
     #[test]

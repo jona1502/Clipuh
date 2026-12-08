@@ -2035,6 +2035,20 @@ impl ClipperWindow {
                         note(t, status)
                     }),
             )
+            .children(updates.progress().map(|percent| {
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(t.colors.border)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(f32::from(percent) / 100.))
+                            .bg(t.colors.accent),
+                    )
+            }))
             .when(action == Some(UpdateAction::Restart), |this| {
                 this.child(note(
                     t,
