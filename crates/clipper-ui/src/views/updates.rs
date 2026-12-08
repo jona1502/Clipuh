@@ -259,11 +259,25 @@ fn after_check(
     }
 }
 
-/// Whether a finished check may tell the user or start the download: only a
-/// background check does, and not when the user turned the checks off while
-/// it ran. A manual check shows its result in Settings.
-fn may_follow_up(manual: bool, checks_on: bool) -> bool {
-    !manual && checks_on
+/// What a newly found update leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FollowUp {
+    Nothing,
+    /// Tell the user it can be downloaded in Settings.
+    Announce,
+    /// The download starts on its own; saying "can be downloaded" would be
+    /// wrong, and the offer is already shown in Settings.
+    Download,
+}
+
+/// Only a background check follows up, and not when the user turned the
+/// checks off while it ran. A manual check shows its result in Settings.
+fn follow_up(manual: bool, checks_on: bool, auto_download: bool) -> FollowUp {
+    match (!manual && checks_on, auto_download) {
+        (false, _) => FollowUp::Nothing,
+        (true, true) => FollowUp::Download,
+        (true, false) => FollowUp::Announce,
+    }
 }
 
 /// The next step the user can start, shown as the button in Settings.
@@ -492,7 +506,11 @@ impl ClipperWindow {
                 let still_checking = matches!(this.updates.state, UpdateState::Checking);
                 let next = after_check(still_checking, manual, outcome, had_offer);
                 // Read now: the user may have turned the checks off meanwhile.
-                let follow_up = may_follow_up(manual, this.config.app.check_for_updates);
+                let follow_up = follow_up(
+                    manual,
+                    this.config.app.check_for_updates,
+                    this.config.app.auto_download_updates,
+                );
                 let (found, error) = match result {
                     Ok(found) => (found, String::new()),
                     Err(error) => (None, error),
@@ -503,10 +521,13 @@ impl ClipperWindow {
                     AfterCheck::Offer => {
                         if let Some(update) = found {
                             log::info!("updates: version {} is available", update.version());
-                            if follow_up {
-                                this.announce_update(update.version(), cx);
-                            }
+                            let version = update.version().to_owned();
                             this.updates.state = UpdateState::Available(update);
+                            match follow_up {
+                                FollowUp::Nothing => {}
+                                FollowUp::Announce => this.announce_update(&version, cx),
+                                FollowUp::Download => this.download_update(cx),
+                            }
                         }
                     }
                     AfterCheck::KeepOffer => {
@@ -527,16 +548,6 @@ impl ClipperWindow {
                         this.updates.state =
                             UpdateState::Failed(format!("Could not check for updates: {error}"));
                     }
-                }
-                if next == AfterCheck::Offer
-                    && follow_up
-                    && should_auto_download(
-                        manual,
-                        this.config.app.auto_download_updates,
-                        &this.updates.view(),
-                    )
-                {
-                    this.download_update(cx);
                 }
                 cx.notify();
             })
@@ -979,11 +990,24 @@ mod tests {
 
     #[test]
     fn a_check_turned_off_meanwhile_stays_quiet() {
-        assert!(may_follow_up(false, true));
-        assert!(!may_follow_up(false, false));
-        // The user asked: the result is shown in Settings, not announced.
-        assert!(!may_follow_up(true, true));
-        assert!(!may_follow_up(true, false));
+        for auto in [false, true] {
+            assert_eq!(follow_up(false, false, auto), FollowUp::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_manual_check_is_not_announced() {
+        for checks_on in [false, true] {
+            for auto in [false, true] {
+                assert_eq!(follow_up(true, checks_on, auto), FollowUp::Nothing);
+            }
+        }
+    }
+
+    #[test]
+    fn a_download_that_starts_on_its_own_is_not_announced() {
+        assert_eq!(follow_up(false, true, false), FollowUp::Announce);
+        assert_eq!(follow_up(false, true, true), FollowUp::Download);
     }
 
     #[test]
