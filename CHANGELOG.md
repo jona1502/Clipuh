@@ -8,6 +8,8 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+## [0.2.0-rc.1] - 2026-12-09
+
 ### Added
 
 - Updates: clipuh looks for new versions (can be turned off) and downloads and installs
@@ -119,6 +121,7 @@ release workflow existed.
 - Opening files and folders no longer blocks the UI. (#48)
 - Timeline scrolling, audio track order and the initial window size. (#52)
 
-[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.1...HEAD
+[0.2.0-rc.1]: https://github.com/jona1502/Clipuh/compare/v0.1.1...v0.2.0-rc.1
 [0.1.1]: https://github.com/jona1502/Clipuh/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jona1502/Clipuh/releases/tag/v0.1.0
