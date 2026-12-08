@@ -267,6 +267,15 @@ impl ClipperWindow {
         }));
     }
 
+    /// Called after the setting changed. Turning checks on looks at once
+    /// instead of waiting for the next interval; turning them off cancels
+    /// nothing that is already running.
+    pub(super) fn automatic_checks_changed(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on && self.updates.state.can_check() {
+            self.check_for_updates(false, cx);
+        }
+    }
+
     /// Runs the step the Settings button currently offers.
     pub(super) fn run_update_action(&mut self, cx: &mut Context<Self>) {
         match self.updates.action() {

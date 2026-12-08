@@ -1982,6 +1982,7 @@ impl ClipperWindow {
             |this, on, cx| {
                 this.config.app.check_for_updates = on;
                 this.persist_config(cx);
+                this.automatic_checks_changed(on, cx);
             },
         );
         let button = action.map(|action| {
