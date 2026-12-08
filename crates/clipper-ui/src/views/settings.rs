@@ -2089,14 +2089,9 @@ impl ClipperWindow {
             .children(
                 updates
                     .notice
-                    .clone()
-                    // While a restart is offered, the only notice worth an error
-                    // is a failed save. Any other one is an old block reason.
-                    .filter(|notice| {
-                        action != Some(UpdateAction::Restart)
-                            || notice.starts_with("Not updated:")
-                    })
-                    .map(|reason| error_note(t, reason)),
+                    .as_ref()
+                    .filter(|notice| notice.visible(action == Some(UpdateAction::Restart)))
+                    .map(|notice| error_note(t, notice.text())),
             )
     }
 

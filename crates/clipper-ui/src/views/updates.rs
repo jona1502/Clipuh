@@ -305,6 +305,39 @@ impl UpdateAction {
     }
 }
 
+/// Why an update step did not go through, shown under the update controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum UpdateNotice {
+    /// The download failed; the offer may be stale.
+    DownloadFailed(String),
+    /// A check the user asked for could not reach the server.
+    CheckFailed(String),
+    /// The restart was stopped because the settings could not be saved.
+    SaveFailed(String),
+    /// The restart was refused because it would interrupt work.
+    RestartBlocked(&'static str),
+}
+
+impl UpdateNotice {
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::DownloadFailed(error) => format!("Could not download the update: {error}"),
+            Self::CheckFailed(error) => format!("Could not check for updates: {error}"),
+            Self::SaveFailed(error) => {
+                format!("Not updated: the settings could not be saved: {error}")
+            }
+            Self::RestartBlocked(reason) => (*reason).to_owned(),
+        }
+    }
+
+    /// Whether the notice is still worth showing. A block reason is read when
+    /// the restart is clicked and never cleared when the block ends, so it is
+    /// old once a restart is offered again. The other kinds stay true.
+    pub(super) fn visible(&self, restart_offered: bool) -> bool {
+        !(restart_offered && matches!(self, Self::RestartBlocked(_)))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     /// `None` if this installation cannot update itself.
@@ -313,8 +346,8 @@ pub(super) struct Updates {
     pub(super) state: UpdateState,
     /// Set whenever a check finishes, for the status text.
     last_check: Option<LastCheck>,
-    /// Why the last "Restart and Update" was refused, or the download failed.
-    pub(super) notice: Option<SharedString>,
+    /// Why the last "Restart and Update" was refused, or a step failed.
+    pub(super) notice: Option<UpdateNotice>,
     _background: Option<Task<()>>,
 }
 
@@ -557,7 +590,7 @@ impl ClipperWindow {
                         log::warn!("updates: check failed: {error}");
                         this.updates.state = previous;
                         this.updates.notice = if manual {
-                            Some(format!("Could not check for updates: {error}").into())
+                            Some(UpdateNotice::CheckFailed(error))
                         } else {
                             previous_notice
                         };
@@ -637,8 +670,7 @@ impl ClipperWindow {
                     }
                     Err(error) => {
                         log::error!("updates: download failed: {error}");
-                        this.updates.notice =
-                            Some(format!("Could not download the update: {error}").into());
+                        this.updates.notice = Some(UpdateNotice::DownloadFailed(error));
                         UpdateState::Available(offered)
                     }
                 };
@@ -680,14 +712,13 @@ impl ClipperWindow {
         };
         cx.notify();
         if let Some(reason) = self.restart_blocked(cx) {
-            self.updates.notice = Some(reason.into());
+            self.updates.notice = Some(UpdateNotice::RestartBlocked(reason));
             return;
         }
         // Settings are saved in the background, which quitting could cut off.
         if let Err(error) = self.save_config_now() {
             log::error!("updates: settings could not be saved: {error}");
-            self.updates.notice =
-                Some(format!("Not updated: the settings could not be saved: {error}").into());
+            self.updates.notice = Some(UpdateNotice::SaveFailed(error.to_string()));
             return;
         }
         self.updates.notice = None;
@@ -706,6 +737,46 @@ impl ClipperWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_notice_has_its_text() {
+        let cases = [
+            (
+                UpdateNotice::DownloadFailed("offline".into()),
+                "Could not download the update: offline",
+            ),
+            (
+                UpdateNotice::CheckFailed("offline".into()),
+                "Could not check for updates: offline",
+            ),
+            (
+                UpdateNotice::SaveFailed("disk full".into()),
+                "Not updated: the settings could not be saved: disk full",
+            ),
+            (
+                UpdateNotice::RestartBlocked("A recording is running. Stop it first, then update."),
+                "A recording is running. Stop it first, then update.",
+            ),
+        ];
+        for (notice, text) in cases {
+            assert_eq!(notice.text(), text);
+        }
+    }
+
+    #[test]
+    fn only_a_stale_block_reason_is_hidden_once_a_restart_is_offered() {
+        let blocked = UpdateNotice::RestartBlocked("A clip is being saved.");
+        assert!(blocked.visible(false));
+        assert!(!blocked.visible(true));
+        for notice in [
+            UpdateNotice::DownloadFailed("offline".into()),
+            UpdateNotice::CheckFailed("offline".into()),
+            UpdateNotice::SaveFailed("disk full".into()),
+        ] {
+            assert!(notice.visible(false));
+            assert!(notice.visible(true));
+        }
+    }
 
     #[test]
     fn an_idle_app_may_restart() {
