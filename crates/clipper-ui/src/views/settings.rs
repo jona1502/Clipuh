@@ -1985,22 +1985,26 @@ impl ClipperWindow {
                 this.automatic_checks_changed(on, cx);
             },
         );
+        // Only a restart can be blocked, by what clipuh is busy with.
+        let blocked = (action == Some(UpdateAction::Restart))
+            .then(|| self.restart_blocked(cx))
+            .flatten();
         let button = action.map(|action| {
-            activatable(
-                button(
-                    t,
-                    "settings-update-action",
-                    action.label(),
-                    ButtonVariant::Secondary,
-                    None,
-                    true,
-                ),
+            let element = button(
                 t,
-                TAB_UPDATES + 1,
-                window,
-                cx,
-                |this, _, cx| this.run_update_action(cx),
-            )
+                "settings-update-action",
+                action.label(),
+                ButtonVariant::Secondary,
+                None,
+                blocked.is_none(),
+            );
+            // A blocked button has no click; it would only repeat the reason.
+            if blocked.is_some() {
+                return element;
+            }
+            activatable(element, t, TAB_UPDATES + 1, window, cx, |this, _, cx| {
+                this.run_update_action(cx)
+            })
         });
         div()
             .flex()
@@ -2055,10 +2059,12 @@ impl ClipperWindow {
                     "Restarting clears the current Instant Replay buffer. Save a clip first if you need it.",
                 ))
             })
+            .children(blocked.map(|reason| note(t, reason)))
             .children(
                 updates
                     .notice
                     .clone()
+                    .filter(|notice| blocked != Some(notice.as_ref()))
                     .map(|reason| error_note(t, reason)),
             )
     }
