@@ -1028,6 +1028,83 @@ mod tests {
     }
 
     #[test]
+    fn every_finished_check_has_one_outcome() {
+        use AfterCheck::*;
+        use CheckOutcome::{Failed as Unreachable, Found, UpToDate as Same};
+        // (manual, outcome, had_offer, expected), while still checking.
+        let table = [
+            (false, Same, false, UpToDate),
+            (true, Same, false, UpToDate),
+            (false, Same, true, UpToDate),
+            (true, Same, true, UpToDate),
+            (false, Found, false, Offer),
+            (true, Found, false, Offer),
+            (false, Found, true, Offer),
+            (true, Found, true, Offer),
+            (false, Unreachable, false, Idle),
+            (true, Unreachable, false, AfterCheck::Failed),
+            (false, Unreachable, true, KeepOffer),
+            (true, Unreachable, true, KeepOffer),
+        ];
+        for (manual, outcome, had_offer, expected) in table {
+            assert_eq!(
+                after_check(true, manual, outcome, had_offer),
+                expected,
+                "manual {manual}, {outcome:?}, offer {had_offer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_background_check_goes_idle_and_remembers_it() {
+        let next = after_check(true, false, CheckOutcome::Failed, false);
+        assert_eq!(next, AfterCheck::Idle);
+        // What the state then shows, with the check recorded as failed.
+        let last = Some(CheckAge {
+            ago: Duration::from_secs(5),
+            failed: true,
+        });
+        let view = UpdateState::Idle.view(last, false);
+        assert_eq!(view, UpdateView::Idle { last_failed: true });
+        assert_eq!(status_line(&view), "Last check failed. Try again.");
+        assert_eq!(action_for(&view), Some(UpdateAction::Check));
+    }
+
+    #[test]
+    fn a_failed_manual_check_shows_the_error_and_allows_another() {
+        let next = after_check(true, true, CheckOutcome::Failed, false);
+        assert_eq!(next, AfterCheck::Failed);
+        let view = UpdateView::Failed("Could not check for updates: offline".into());
+        assert_eq!(status_line(&view), "Could not check for updates: offline");
+        assert_eq!(action_for(&view), Some(UpdateAction::Check));
+    }
+
+    #[test]
+    fn a_check_never_replaces_a_running_or_finished_download() {
+        // Ready (restored) and Downloading are not `Checking`, so whatever
+        // the check found, the state stays.
+        for manual in [false, true] {
+            for outcome in [
+                CheckOutcome::UpToDate,
+                CheckOutcome::Found,
+                CheckOutcome::Failed,
+            ] {
+                assert_eq!(after_check(false, manual, outcome, false), AfterCheck::Keep);
+            }
+        }
+        // And neither of them offers a check meanwhile.
+        let ready = UpdateView::Ready {
+            version: "1.2.0".into(),
+        };
+        assert_eq!(action_for(&ready), Some(UpdateAction::Restart));
+        let downloading = UpdateView::Downloading {
+            version: "1.2.0".into(),
+            percent: 5,
+        };
+        assert_eq!(action_for(&downloading), None);
+    }
+
+    #[test]
     fn a_check_turned_off_meanwhile_stays_quiet() {
         for auto in [false, true] {
             assert_eq!(follow_up(false, false, auto), FollowUp::Nothing);
