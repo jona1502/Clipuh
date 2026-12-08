@@ -157,12 +157,13 @@ impl LastCheck {
     }
 }
 
+/// Shown instead of the update controls when this copy cannot update itself.
+const UNSUPPORTED: &str = "Updates need the clipuh installer. This is a portable or development copy; get the setup from GitHub Releases.";
+
 /// The status text next to the update button.
 fn status_line(view: &UpdateView) -> String {
     match view {
-        UpdateView::Unsupported => {
-            "Updates need the clipuh installer. This copy does not update itself.".into()
-        }
+        UpdateView::Unsupported => UNSUPPORTED.into(),
         UpdateView::Idle { last_failed: true } => "Last check failed. Try again.".into(),
         UpdateView::Idle { last_failed: false } => "Not checked yet".into(),
         UpdateView::Checking => "Checking…".into(),
@@ -623,7 +624,7 @@ mod tests {
         let cases = [
             (
                 UpdateView::Unsupported,
-                "Updates need the clipuh installer. This copy does not update itself.",
+                "Updates need the clipuh installer. This is a portable or development copy; get the setup from GitHub Releases.",
             ),
             (UpdateView::Idle { last_failed: false }, "Not checked yet"),
             (
