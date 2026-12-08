@@ -18,6 +18,8 @@ use crate::state::{Phase, ReplayPhase};
 /// Leaves startup (and the replay autostart) alone before the first check.
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the "checked N min ago" text is looked at again.
+const AGE_REFRESH: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub(super) enum UpdateState {
@@ -166,6 +168,11 @@ impl LastCheck {
 
 /// Shown instead of the update controls when this copy cannot update itself.
 const UNSUPPORTED: &str = "Updates need the clipuh installer. This is a portable or development copy; get the setup from GitHub Releases.";
+
+/// Whether the status text of `view` changes with time alone.
+fn shows_age(view: &UpdateView) -> bool {
+    matches!(view, UpdateView::UpToDate { checked: Some(_) })
+}
 
 /// The status text next to the update button.
 fn status_line(view: &UpdateView) -> String {
@@ -431,13 +438,29 @@ impl ClipperWindow {
             if restored.is_err() {
                 return;
             }
-            let mut wait = FIRST_CHECK;
+            let mut next_check = Instant::now() + FIRST_CHECK;
+            let mut shown = String::new();
             loop {
+                // Wakes once a minute so "checked N min ago" stays current.
+                let wait = next_check
+                    .saturating_duration_since(Instant::now())
+                    .min(AGE_REFRESH);
                 cx.background_executor().timer(wait).await;
-                wait = CHECK_INTERVAL;
                 let alive = this.update(cx, |this, cx| {
-                    if this.config.app.check_for_updates {
-                        this.check_for_updates(false, cx);
+                    let now = Instant::now();
+                    if now >= next_check {
+                        next_check = now + CHECK_INTERVAL;
+                        if this.config.app.check_for_updates {
+                            this.check_for_updates(false, cx);
+                        }
+                    }
+                    let view = this.updates.view();
+                    if shows_age(&view) {
+                        let text = status_line(&view);
+                        if text != shown {
+                            shown = text;
+                            cx.notify();
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -871,6 +894,22 @@ mod tests {
             UpdateState::Failed("offline".into()).view(None, false),
             UpdateView::Failed("offline".into())
         );
+    }
+
+    #[test]
+    fn only_the_up_to_date_text_ages() {
+        let age = |checked| UpdateView::UpToDate { checked };
+        assert!(shows_age(&age(Some(Duration::from_secs(1)))));
+        assert!(!shows_age(&age(None)));
+        for view in [
+            UpdateView::Idle { last_failed: true },
+            UpdateView::Checking,
+            available(),
+            UpdateView::Failed("offline".into()),
+            UpdateView::Unsupported,
+        ] {
+            assert!(!shows_age(&view));
+        }
     }
 
     #[test]
