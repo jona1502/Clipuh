@@ -90,6 +90,7 @@ pub(super) fn closes_to_tray(tray_icon: bool, minimize_to_tray: bool) -> bool {
 /// The tray's view of the authoritative app state.
 pub(crate) fn tray_state(recording: &RecordingState, has_recent_clip: bool) -> TrayMenuState {
     let replay = match recording.replay.phase {
+        ReplayPhase::Running { .. } if recording.replay.waiting_for_game() => TrayReplay::Waiting,
         ReplayPhase::Running { .. } => TrayReplay::On,
         ReplayPhase::Starting => TrayReplay::Starting,
         ReplayPhase::Stopping => TrayReplay::Stopping,
@@ -563,6 +564,31 @@ mod tests {
         s.apply(RecorderEvent::ReplayStopped {
             error: Some("encoder lost".into()),
         });
+        assert_eq!(tray_state(&s, false).replay, TrayReplay::Off);
+    }
+
+    #[test]
+    fn tray_shows_a_replay_that_waits_for_a_game_and_still_saves() {
+        let mut s = RecordingState::default();
+        s.apply(RecorderEvent::ReplayStarted {
+            encoder: "x".into(),
+        });
+        let waiting = |waiting_for_game| {
+            RecorderEvent::ReplayStatus(clipper_core::recording::ReplayStatus {
+                waiting_for_game,
+                ..Default::default()
+            })
+        };
+        s.apply(waiting(true));
+        let t = tray_state(&s, false);
+        assert_eq!(t.replay, TrayReplay::Waiting);
+        // What was buffered before the pause can be saved.
+        assert!(t.can_save);
+        s.apply(waiting(false));
+        assert_eq!(tray_state(&s, false).replay, TrayReplay::On);
+        // A stopped replay is never "waiting", whatever the last status said.
+        s.apply(waiting(true));
+        s.apply(RecorderEvent::ReplayStopped { error: None });
         assert_eq!(tray_state(&s, false).replay, TrayReplay::Off);
     }
 
