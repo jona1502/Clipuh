@@ -396,5 +396,230 @@ fn cavlc_variant(nal: &[u8], pps: &Pps, new_id: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// Slices
+// ---------------------------------------------------------------------------
+
+/// What [`SkipConfig::inspect`] learns from a real slice NAL unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceInfo {
+    pub idr: bool,
+    /// `nal_ref_idc != 0`.
+    pub reference: bool,
+    pub frame_num: u32,
+    /// `pic_order_cnt_lsb` (type 0 only) and its bit position in the RBSP.
+    pub poc_lsb: Option<(u32, usize)>,
+    /// B slice (`slice_type` 1 or 6).
+    pub bipredicted: bool,
+}
+
+/// Everything needed to build skip pictures for one stream.
+#[derive(Clone, Debug)]
+pub struct SkipConfig {
+    sps: Sps,
+    pps: Pps,
+    /// PPS id the skip slices refer to.
+    skip_pps_id: u32,
+    /// Extra PPS (CAVLC twin) to publish next to the encoder's; `None` when
+    /// the encoder's PPS is CAVLC already.
+    extra_pps: Option<Vec<u8>>,
+}
+
+impl SkipConfig {
+    /// `sps` and `pps` are the encoder's parameter sets (NAL units with
+    /// header, no start code).
+    pub fn new(sps: &[u8], pps: &[u8]) -> Result<Self, Unsupported> {
+        let sps_info = parse_sps(sps)?;
+        let pps_info = parse_pps(pps)?;
+        if pps_info.sps_id != sps_info.sps_id {
+            return Err(Unsupported("PPS refers to another SPS"));
+        }
+        if pps_info.weighted_pred {
+            return Err(Unsupported("explicit weighted prediction"));
+        }
+        let (skip_pps_id, extra_pps) = if pps_info.cabac {
+            let id = (pps_info.pps_id + 1) % 256;
+            let twin = cavlc_variant(pps, &pps_info, id)
+                .ok_or(Unsupported("cannot derive the CAVLC PPS"))?;
+            // The twin must parse back as intended.
+            let check = parse_pps(&twin)?;
+            if check.cabac
+                || check.pps_id != id
+                || check.sps_id != pps_info.sps_id
+                || check.deblocking_filter_control_present
+                    != pps_info.deblocking_filter_control_present
+            {
+                return Err(Unsupported("CAVLC PPS did not round-trip"));
+            }
+            (id, Some(twin))
+        } else {
+            (pps_info.pps_id, None)
+        };
+        let config = Self {
+            sps: sps_info,
+            pps: pps_info,
+            skip_pps_id,
+            extra_pps,
+        };
+        if config.max_run() == 0 {
+            return Err(Unsupported("no room for skipped pictures in the POC range"));
+        }
+        Ok(config)
+    }
+
+    pub fn sps(&self) -> &Sps {
+        &self.sps
+    }
+
+    /// The additional PPS to carry next to the encoder's one.
+    pub fn extra_pps(&self) -> Option<&[u8]> {
+        self.extra_pps.as_deref()
+    }
+
+    pub fn max_frame_num(&self) -> u32 {
+        1 << self.sps.log2_max_frame_num
+    }
+
+    /// `MaxPicOrderCntLsb` (type 0) or 0.
+    fn max_poc_lsb(&self) -> u32 {
+        match self.sps.poc {
+            PocType::Lsb { log2_max_lsb } => 1 << log2_max_lsb,
+            PocType::FromFrameNum => 0,
+        }
+    }
+
+    /// Longest run of skipped pictures between two real ones. The encoder's
+    /// own step between consecutive pictures is 2 (see the module docs); the
+    /// POC distance of two reference pictures, `step + run`, must stay below
+    /// `MaxPicOrderCntLsb / 2`.
+    pub fn max_run(&self) -> u32 {
+        match self.sps.poc {
+            PocType::Lsb { .. } => (self.max_poc_lsb() / 2).saturating_sub(1 + ENCODER_POC_STEP),
+            PocType::FromFrameNum => 1,
+        }
+    }
+
+    /// The skip picture as one NAL unit (header byte included, escaped).
+    pub fn skip_nal(&self, frame_num: u32, poc_lsb: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.ue(0); // first_mb_in_slice
+        w.ue(5); // slice_type: P, every slice of the picture
+        w.ue(self.skip_pps_id);
+        w.bits(
+            u64::from(frame_num % self.max_frame_num()),
+            self.sps.log2_max_frame_num,
+        );
+        if let PocType::Lsb { log2_max_lsb } = self.sps.poc {
+            w.bits(u64::from(poc_lsb % self.max_poc_lsb()), log2_max_lsb);
+            if self.pps.bottom_field_pic_order_in_frame_present {
+                w.se(0); // delta_pic_order_cnt_bottom
+            }
+        }
+        if self.pps.redundant_pic_cnt_present {
+            w.ue(0);
+        }
+        w.bit(0); // num_ref_idx_active_override_flag
+        w.bit(0); // ref_pic_list_modification_flag_l0
+        // nal_ref_idc = 0: no dec_ref_pic_marking; CAVLC: no cabac_init_idc.
+        w.se(0); // slice_qp_delta
+        if self.pps.deblocking_filter_control_present {
+            w.ue(1); // disable_deblocking_filter_idc
+        }
+        w.ue(self.sps.pic_size_in_mbs()); // mb_skip_run: the whole picture
+        let mut nal = vec![0x01]; // nal_ref_idc 0, nal_unit_type 1
+        nal.extend(escape_rbsp(&w.finish_rbsp()));
+        nal
+    }
+
+    /// The skip picture as an AVCC access unit (4-byte length prefix).
+    pub fn skip_avcc(&self, frame_num: u32, poc_lsb: u32) -> Vec<u8> {
+        let nal = self.skip_nal(frame_num, poc_lsb);
+        let mut out = (nal.len() as u32).to_be_bytes().to_vec();
+        out.extend(nal);
+        out
+    }
+
+    /// Reads the slice header fields of a real slice NAL unit (type 1 or 5)
+    /// the sequencer needs. `None` if it is not a slice of this stream's
+    /// parameter sets.
+    pub fn inspect(&self, nal: &[u8]) -> Option<SliceInfo> {
+        let kind = nal.first()? & 0x1f;
+        if kind != 1 && kind != 5 {
+            return None;
+        }
+        let rbsp = unescape_rbsp(&nal[1..]);
+        let mut r = BitReader::new(&rbsp);
+        r.ue()?; // first_mb_in_slice
+        let slice_type = r.ue()?;
+        if r.ue()? != self.pps.pps_id {
+            return None;
+        }
+        let frame_num = r.bits(self.sps.log2_max_frame_num)?;
+        if kind == 5 {
+            r.ue()?; // idr_pic_id
+        }
+        let poc_lsb = match self.sps.poc {
+            PocType::Lsb { log2_max_lsb } => {
+                let at = r.position();
+                Some((r.bits(log2_max_lsb)?, at))
+            }
+            PocType::FromFrameNum => None,
+        };
+        Some(SliceInfo {
+            idr: kind == 5,
+            reference: (nal[0] >> 5) & 3 != 0,
+            frame_num,
+            poc_lsb,
+            bipredicted: matches!(slice_type % 5, 1),
+        })
+    }
+
+    /// Adds `delta` to `pic_order_cnt_lsb` of the slice NAL unit `nal`.
+    fn shift_poc_lsb(&self, nal: &[u8], delta: u32) -> Option<Vec<u8>> {
+        let info = self.inspect(nal)?;
+        let (lsb, position) = info.poc_lsb?;
+        let PocType::Lsb { log2_max_lsb } = self.sps.poc else {
+            return None;
+        };
+        let new = (lsb + delta) % self.max_poc_lsb();
+        let mut rbsp = unescape_rbsp(&nal[1..]);
+        for index in 0..log2_max_lsb as usize {
+            let at = position + index;
+            let bit = (new >> (log2_max_lsb as usize - 1 - index)) & 1;
+            let mask = 0x80u8 >> (at & 7);
+            if bit == 1 {
+                rbsp[at >> 3] |= mask;
+            } else {
+                rbsp[at >> 3] &= !mask;
+            }
+        }
+        let mut out = vec![nal[0]];
+        out.extend(escape_rbsp(&rbsp));
+        Some(out)
+    }
+}
+
+/// Step of `pic_order_cnt_lsb` between consecutive pictures of the supported
+/// hardware encoders (2: one per field, frame coding).
+const ENCODER_POC_STEP: u32 = 2;
+
+/// The NAL units of an AVCC access unit (4-byte lengths); stops at the first
+/// inconsistent length.
+fn avcc_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while rest.len() >= 4 {
+        let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let Some(nal) = rest.get(4..4 + len) else {
+            break;
+        };
+        if !nal.is_empty() {
+            out.push(nal);
+        }
+        rest = &rest[4 + len..];
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;
