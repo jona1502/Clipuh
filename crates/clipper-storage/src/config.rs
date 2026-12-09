@@ -1,8 +1,8 @@
 use clipper_core::hotkey::{DEFAULT_SAVE_REPLAY, Hotkey};
 use clipper_core::recording::{
-    AudioSourceTarget, MAX_AUDIO_GAIN_PERCENT, MAX_RECORDED_AUDIO_SOURCES, NoiseGateSettings,
-    QualityProfile, REPLAY_DURATIONS_SECONDS, RecordingAudioOptions, RecordingAudioSource,
-    RecordingOptions, ReplayOptions, h264_supports,
+    AudioSourceTarget, GameSettings, MAX_AUDIO_GAIN_PERCENT, MAX_RECORDED_AUDIO_SOURCES,
+    NoiseGateSettings, QualityProfile, REPLAY_DURATIONS_SECONDS, RecordingAudioOptions,
+    RecordingAudioSource, RecordingOptions, ReplayOptions, h264_supports,
 };
 use directories::{BaseDirs, ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
@@ -226,8 +226,17 @@ impl AppConfig {
             memory_limit_bytes: u64::from(self.replay.memory_limit_megabytes) * 1024 * 1024,
             cache_directory: Some(cache_directory),
             disk_limit_bytes: u64::from(self.replay.disk_limit_megabytes) * 1024 * 1024,
-            games: Default::default(),
+            games: self.game_settings(),
         })
+    }
+
+    /// The game detection settings, also sent live to a running replay.
+    pub fn game_settings(&self) -> GameSettings {
+        GameSettings {
+            games_only: self.replay.games_only,
+            announce: self.replay.announce_clipping,
+            executables: self.replay.game_executables.clone(),
+        }
     }
 
     /// Saves this configuration to the per-user settings path.
@@ -374,6 +383,16 @@ pub struct ReplaySettings {
     pub cache_directory: Option<PathBuf>,
     /// Upper bound for temporary SSD segments, in MiB.
     pub disk_limit_megabytes: u32,
+    /// Record only while a game is in the foreground; otherwise the replay
+    /// waits without encoding and keeps what it already holds.
+    pub games_only: bool,
+    /// Show a silent notice once per game session when a game is being
+    /// clipped. Applies whether or not `games_only` is on.
+    pub announce_clipping: bool,
+    /// Programs (`game.exe`) that always count as a game while in front, for
+    /// windowed games the full-screen detection cannot see. No settings page:
+    /// edit `config.toml`.
+    pub game_executables: Vec<String>,
 }
 
 impl Default for ReplaySettings {
@@ -386,6 +405,9 @@ impl Default for ReplaySettings {
             cache_directory: None,
             disk_limit_megabytes: 4096,
             hotkey: DEFAULT_SAVE_REPLAY.to_owned(),
+            games_only: false,
+            announce_clipping: true,
+            game_executables: Vec::new(),
         }
     }
 }
@@ -2016,7 +2038,7 @@ start_on_login = true
             "output_device",
             "microphone_gain_percent",
             "desktop_gain_percent",
-            "game",
+            "game =",
             "discord",
             "desktop =",
             "microphone =",
@@ -2432,6 +2454,10 @@ hotkey = \"F9\"
         assert!(!config.replay.enabled);
         assert_eq!(config.replay.cache_directory, None);
         assert_eq!(config.replay.disk_limit_megabytes, 4096);
+        // Game detection: off by default, the notice on.
+        assert!(!config.replay.games_only);
+        assert!(config.replay.announce_clipping);
+        assert!(config.replay.game_executables.is_empty());
         let temp = TestDir::new();
         let path = temp.path("legacy.toml");
         fs::write(&path, "[replay]\nduration_seconds = 60\n").expect("write");
@@ -2439,6 +2465,33 @@ hotkey = \"F9\"
             AppConfig::load_from(&path).expect("load").replay,
             config.replay
         );
+    }
+
+    #[test]
+    fn game_settings_load_round_trip_and_reach_the_replay_options() {
+        let temp = TestDir::new();
+        let path = temp.path("games.toml");
+        fs::write(
+            &path,
+            "[replay]\ngames_only = true\nannounce_clipping = false\ngame_executables = [\"Old.exe\"]\n",
+        )
+        .expect("write");
+        let config = AppConfig::load_from(&path).expect("load");
+        assert!(config.replay.games_only);
+        assert!(!config.replay.announce_clipping);
+        let settings = config.game_settings();
+        assert_eq!(
+            settings,
+            GameSettings {
+                games_only: true,
+                announce: false,
+                executables: vec!["Old.exe".to_owned()],
+            }
+        );
+        assert_eq!(config.replay_options().expect("options").games, settings);
+        let saved = temp.path("saved.toml");
+        config.save_to(&saved).expect("save");
+        assert_eq!(AppConfig::load_from(&saved).expect("load"), config);
     }
 
     #[test]
