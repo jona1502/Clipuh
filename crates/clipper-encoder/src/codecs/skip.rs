@@ -52,6 +52,16 @@
 //! prediction, unparsable or unexpected headers, a non-reference real
 //! picture, B slices) makes the session fall back to real encodes.
 
+/// Reason the stream is not eligible for skip pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unsupported(pub &'static str);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bit reader / writer, emulation prevention
 // ---------------------------------------------------------------------------
@@ -200,6 +210,190 @@ pub(crate) fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
 fn stop_bit_position(rbsp: &[u8]) -> Option<usize> {
     let index = rbsp.iter().rposition(|byte| *byte != 0)?;
     Some(index * 8 + 7 - rbsp[index].trailing_zeros() as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter sets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PocType {
+    /// `pic_order_cnt_type = 0` with `log2_max_pic_order_cnt_lsb`.
+    Lsb { log2_max_lsb: u32 },
+    /// `pic_order_cnt_type = 2`.
+    FromFrameNum,
+}
+
+/// The fields of a sequence parameter set the skip slices depend on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sps {
+    pub profile_idc: u8,
+    pub sps_id: u32,
+    pub log2_max_frame_num: u32,
+    pub poc: PocType,
+    pub max_num_ref_frames: u32,
+    pub width_mbs: u32,
+    pub height_mbs: u32,
+}
+
+impl Sps {
+    pub fn pic_size_in_mbs(&self) -> u32 {
+        self.width_mbs * self.height_mbs
+    }
+}
+
+fn skip_scaling_list(reader: &mut BitReader<'_>, size: u32) -> Option<()> {
+    let (mut last, mut next) = (8i32, 8i32);
+    for _ in 0..size {
+        if next != 0 {
+            let delta = reader.se()?;
+            next = (last + delta + 256).rem_euclid(256);
+        }
+        if next != 0 {
+            last = next;
+        }
+    }
+    Some(())
+}
+
+/// Parses an SPS NAL unit (with its NAL header byte).
+pub fn parse_sps(nal: &[u8]) -> Result<Sps, Unsupported> {
+    const TRUNCATED: Unsupported = Unsupported("truncated SPS");
+    if nal.len() < 5 || nal[0] & 0x1f != 7 {
+        return Err(Unsupported("not an SPS"));
+    }
+    let rbsp = unescape_rbsp(&nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    let profile_idc = r.bits(8).ok_or(TRUNCATED)? as u8;
+    r.bits(16).ok_or(TRUNCATED)?; // constraint flags, level_idc
+    let sps_id = r.ue().ok_or(TRUNCATED)?;
+    let mut chroma_format_idc = 1;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = r.ue().ok_or(TRUNCATED)?;
+        if chroma_format_idc == 3 {
+            r.bit().ok_or(TRUNCATED)?;
+        }
+        r.ue().ok_or(TRUNCATED)?; // bit_depth_luma_minus8
+        r.ue().ok_or(TRUNCATED)?; // bit_depth_chroma_minus8
+        r.bit().ok_or(TRUNCATED)?; // qpprime_y_zero_transform_bypass_flag
+        if r.bit().ok_or(TRUNCATED)? == 1 {
+            let lists = if chroma_format_idc != 3 { 8 } else { 12 };
+            for index in 0..lists {
+                if r.bit().ok_or(TRUNCATED)? == 1 {
+                    skip_scaling_list(&mut r, if index < 6 { 16 } else { 64 }).ok_or(TRUNCATED)?;
+                }
+            }
+        }
+    }
+    if chroma_format_idc != 1 {
+        return Err(Unsupported("not 4:2:0"));
+    }
+    let log2_max_frame_num = r.ue().ok_or(TRUNCATED)? + 4;
+    let poc = match r.ue().ok_or(TRUNCATED)? {
+        0 => PocType::Lsb {
+            log2_max_lsb: r.ue().ok_or(TRUNCATED)? + 4,
+        },
+        2 => PocType::FromFrameNum,
+        _ => return Err(Unsupported("pic_order_cnt_type 1")),
+    };
+    let max_num_ref_frames = r.ue().ok_or(TRUNCATED)?;
+    r.bit().ok_or(TRUNCATED)?; // gaps_in_frame_num_value_allowed_flag
+    let width_mbs = r.ue().ok_or(TRUNCATED)? + 1;
+    let height_map_units = r.ue().ok_or(TRUNCATED)? + 1;
+    if r.bit().ok_or(TRUNCATED)? == 0 {
+        return Err(Unsupported("interlaced (frame_mbs_only_flag = 0)"));
+    }
+    if log2_max_frame_num > 16
+        || matches!(poc, PocType::Lsb { log2_max_lsb } if log2_max_lsb > 16)
+        || max_num_ref_frames == 0
+        || width_mbs > 1024
+        || height_map_units > 1024
+    {
+        return Err(Unsupported("unusual SPS values"));
+    }
+    Ok(Sps {
+        profile_idc,
+        sps_id,
+        log2_max_frame_num,
+        poc,
+        max_num_ref_frames,
+        width_mbs,
+        height_mbs: height_map_units,
+    })
+}
+
+/// The fields of a picture parameter set the skip slices depend on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pps {
+    pub pps_id: u32,
+    pub sps_id: u32,
+    pub cabac: bool,
+    pub bottom_field_pic_order_in_frame_present: bool,
+    pub weighted_pred: bool,
+    pub deblocking_filter_control_present: bool,
+    pub redundant_pic_cnt_present: bool,
+    /// Bit position (in the RBSP) just after `entropy_coding_mode_flag`.
+    after_entropy_flag: usize,
+}
+
+/// Parses a PPS NAL unit (with its NAL header byte).
+pub fn parse_pps(nal: &[u8]) -> Result<Pps, Unsupported> {
+    const TRUNCATED: Unsupported = Unsupported("truncated PPS");
+    if nal.len() < 3 || nal[0] & 0x1f != 8 {
+        return Err(Unsupported("not a PPS"));
+    }
+    let rbsp = unescape_rbsp(&nal[1..]);
+    let mut r = BitReader::new(&rbsp);
+    let pps_id = r.ue().ok_or(TRUNCATED)?;
+    let sps_id = r.ue().ok_or(TRUNCATED)?;
+    let cabac = r.bit().ok_or(TRUNCATED)? == 1;
+    let after_entropy_flag = r.position();
+    let bottom = r.bit().ok_or(TRUNCATED)? == 1;
+    if r.ue().ok_or(TRUNCATED)? != 0 {
+        return Err(Unsupported("slice groups (FMO)"));
+    }
+    r.ue().ok_or(TRUNCATED)?; // num_ref_idx_l0_default_active_minus1
+    r.ue().ok_or(TRUNCATED)?; // num_ref_idx_l1_default_active_minus1
+    let weighted_pred = r.bit().ok_or(TRUNCATED)? == 1;
+    r.bits(2).ok_or(TRUNCATED)?; // weighted_bipred_idc
+    r.se().ok_or(TRUNCATED)?; // pic_init_qp_minus26
+    r.se().ok_or(TRUNCATED)?; // pic_init_qs_minus26
+    r.se().ok_or(TRUNCATED)?; // chroma_qp_index_offset
+    let deblocking = r.bit().ok_or(TRUNCATED)? == 1;
+    r.bit().ok_or(TRUNCATED)?; // constrained_intra_pred_flag
+    let redundant = r.bit().ok_or(TRUNCATED)? == 1;
+    Ok(Pps {
+        pps_id,
+        sps_id,
+        cabac,
+        bottom_field_pic_order_in_frame_present: bottom,
+        weighted_pred,
+        deblocking_filter_control_present: deblocking,
+        redundant_pic_cnt_present: redundant,
+        after_entropy_flag,
+    })
+}
+
+/// A copy of the PPS `nal` with `entropy_coding_mode_flag = 0` and id
+/// `new_id`; every other bit is kept.
+fn cavlc_variant(nal: &[u8], pps: &Pps, new_id: u32) -> Option<Vec<u8>> {
+    let rbsp = unescape_rbsp(&nal[1..]);
+    let stop = stop_bit_position(&rbsp)?;
+    let mut reader = BitReader::new(&rbsp);
+    let mut writer = BitWriter::default();
+    writer.ue(new_id);
+    writer.ue(pps.sps_id);
+    writer.bit(0);
+    reader.bits(pps.after_entropy_flag as u32)?; // skip the three leading fields
+    while reader.position() < stop {
+        writer.bit(reader.bit()?);
+    }
+    let mut out = vec![nal[0]];
+    out.extend(escape_rbsp(&writer.finish_rbsp()));
+    Some(out)
 }
 
 #[cfg(test)]

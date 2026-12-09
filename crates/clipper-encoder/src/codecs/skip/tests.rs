@@ -1,5 +1,22 @@
 use super::*;
 
+/// Parameter sets captured from the AMD hardware encoder on the dev machine
+/// (1920x1080; Main profile for Performance, High for Balanced and Quality):
+/// 4-bit frame_num, POC type 0 with a 5-bit lsb, four reference frames,
+/// CABAC, deblocking control present, cropping.
+const AMD_MAIN_SPS: &str = "674d042ae8a03c0113f2ffe00020002810000003001000000788f0884658";
+
+const AMD_HIGH_SPS: &str = "6764042aacd140780227e5ffc00040005020000003002000000f11e1108cb0";
+
+const AMD_PPS: &str = "68ee3c80";
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn bits_of(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:08b}")).collect()
 }
@@ -95,4 +112,24 @@ fn emulation_prevention_escapes_and_restores() {
         })
         .collect();
     assert_eq!(unescape_rbsp(&escape_rbsp(&data)), data);
+}
+
+#[test]
+fn parses_captured_amd_parameter_sets() {
+    for (sps, profile) in [(AMD_MAIN_SPS, 77), (AMD_HIGH_SPS, 100)] {
+        let sps = parse_sps(&hex(sps)).unwrap();
+        assert_eq!(sps.profile_idc, profile);
+        assert_eq!(sps.sps_id, 0);
+        assert_eq!(sps.log2_max_frame_num, 4);
+        assert_eq!(sps.poc, PocType::Lsb { log2_max_lsb: 5 });
+        assert_eq!(sps.max_num_ref_frames, 4);
+        assert_eq!((sps.width_mbs, sps.height_mbs), (120, 68));
+        assert_eq!(sps.pic_size_in_mbs(), 8160);
+    }
+    let pps = parse_pps(&hex(AMD_PPS)).unwrap();
+    assert_eq!((pps.pps_id, pps.sps_id), (0, 0));
+    assert!(pps.cabac);
+    assert!(!pps.weighted_pred && !pps.bottom_field_pic_order_in_frame_present);
+    assert!(pps.deblocking_filter_control_present);
+    assert!(!pps.redundant_pic_cnt_present);
 }
