@@ -52,6 +52,8 @@
 //! prediction, unparsable or unexpected headers, a non-reference real
 //! picture, B slices) makes the session fall back to real encodes.
 
+use std::collections::VecDeque;
+
 /// Reason the stream is not eligible for skip pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsupported(pub &'static str);
@@ -693,6 +695,255 @@ impl Schedule {
     pub fn commit_skip(&mut self) {
         self.slots += 1;
         self.run += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decode order side: placing skip pictures between real ones
+// ---------------------------------------------------------------------------
+
+/// A skip picture ready for the packet stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkipPacket {
+    pub avcc: Vec<u8>,
+    pub pts: i64,
+    pub dts: i64,
+    pub duration: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LastReal {
+    frame_num: u32,
+    /// `pic_order_cnt_lsb` as the encoder wrote it.
+    enc_lsb: u32,
+    /// `pic_order_cnt_lsb` as written to the stream (after patching).
+    out_lsb: u32,
+    pts: i64,
+    dts: i64,
+}
+
+struct Waiting {
+    pts: i64,
+    duration: i64,
+}
+
+/// Turns skip slots into pictures in decode order. Real pictures leave the
+/// asynchronous encoder some time after they were submitted, so a skip slot
+/// is a placeholder until every real picture submitted before it has been
+/// output; only then are `frame_num` and the POC known.
+pub struct SkipSequencer {
+    config: SkipConfig,
+    /// pts of real pictures submitted and not yet output.
+    inflight: VecDeque<i64>,
+    waiting: VecDeque<Waiting>,
+    last: Option<LastReal>,
+    /// Skipped pictures output since the last real one (decode order).
+    run: u32,
+    /// Added to the lsb of real pictures (mod `MaxPicOrderCntLsb`).
+    poc_offset: u32,
+    /// Real pictures output so far that fit the assumptions.
+    verified: u32,
+    broken: Option<&'static str>,
+    skipped: u64,
+}
+
+/// Real pictures that must have been output and checked before skipping.
+const VERIFIED_REALS: u32 = 2;
+
+impl SkipSequencer {
+    pub fn new(config: SkipConfig) -> Self {
+        Self {
+            config,
+            inflight: VecDeque::new(),
+            waiting: VecDeque::new(),
+            last: None,
+            run: 0,
+            poc_offset: 0,
+            verified: 0,
+            broken: None,
+            skipped: 0,
+        }
+    }
+
+    pub fn config(&self) -> &SkipConfig {
+        &self.config
+    }
+
+    /// Skipping is allowed: the first real pictures were checked and nothing
+    /// unexpected was seen.
+    pub fn ready(&self) -> bool {
+        self.broken.is_none() && self.verified >= VERIFIED_REALS
+    }
+
+    /// Why skipping was given up, if it was.
+    pub fn broken(&self) -> Option<&'static str> {
+        self.broken
+    }
+
+    /// Gives up skipping for the rest of the session (the caller saw
+    /// something this module cannot judge, e.g. reordered output).
+    pub fn give_up(&mut self, reason: &'static str) {
+        self.broken.get_or_insert(reason);
+    }
+
+    /// Skip pictures produced so far.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// A real picture with presentation time `pts` was queued for the
+    /// encoder.
+    pub fn submit_real(&mut self, pts: i64) {
+        self.inflight.push_back(pts);
+    }
+
+    /// A skip slot at `pts`.
+    pub fn submit_skip(&mut self, pts: i64, duration: i64) {
+        self.waiting.push_back(Waiting { pts, duration });
+    }
+
+    fn skip_picture(&mut self, waiting: Waiting, out: &mut Vec<SkipPacket>) {
+        let Some(last) = self.last else {
+            return;
+        };
+        let frame_num = (last.frame_num + 1) % self.config.max_frame_num();
+        let max_lsb = self.config.max_poc_lsb();
+        let lsb = if max_lsb == 0 {
+            0
+        } else {
+            (last.out_lsb + 1 + self.run) % max_lsb
+        };
+        self.run += 1;
+        if max_lsb != 0 {
+            self.poc_offset = (self.poc_offset + 1) % max_lsb;
+        }
+        // Same pts-to-dts lead as the encoder's pictures (0 without B-frames).
+        let lead = (last.pts - last.dts).max(0);
+        self.skipped += 1;
+        out.push(SkipPacket {
+            avcc: self.config.skip_avcc(frame_num, lsb),
+            pts: waiting.pts,
+            dts: waiting.pts - lead,
+            duration: waiting.duration,
+        });
+    }
+
+    /// Releases the waiting skip slots whose pts is below `bound` (all of
+    /// them for `None`).
+    fn release(&mut self, bound: Option<i64>, out: &mut Vec<SkipPacket>) {
+        while let Some(front) = self.waiting.front() {
+            if bound.is_some_and(|bound| front.pts >= bound) {
+                break;
+            }
+            let Some(waiting) = self.waiting.pop_front() else {
+                break;
+            };
+            self.skip_picture(waiting, out);
+        }
+    }
+
+    /// Skip pictures that became placeable since: every real picture before
+    /// them has been output. Call after `real_output` and when idle.
+    pub fn release_ready(&mut self, out: &mut Vec<SkipPacket>) {
+        let bound = self.inflight.front().copied();
+        self.release(bound, out);
+    }
+
+    /// Releases everything (the encoder was drained).
+    pub fn release_all(&mut self, out: &mut Vec<SkipPacket>) {
+        self.inflight.clear();
+        self.release(None, out);
+    }
+
+    /// A real picture left the encoder (decode order). Appends the skip
+    /// pictures that precede it to `out` and patches `avcc` (its POC) when
+    /// earlier skipped pictures shifted the numbering.
+    pub fn real_output(
+        &mut self,
+        avcc: &mut Vec<u8>,
+        pts: i64,
+        dts: i64,
+        out: &mut Vec<SkipPacket>,
+    ) {
+        self.release(Some(pts), out);
+        while self.inflight.front().is_some_and(|front| *front <= pts) {
+            self.inflight.pop_front();
+        }
+        let mut first: Option<SliceInfo> = None;
+        for nal in avcc_nals(avcc) {
+            let kind = nal[0] & 0x1f;
+            if kind != 1 && kind != 5 {
+                continue;
+            }
+            let Some(info) = self.config.inspect(nal) else {
+                self.broken.get_or_insert("unparsable slice header");
+                return;
+            };
+            first.get_or_insert(info);
+        }
+        let Some(info) = first else {
+            return; // parameter sets / SEI only
+        };
+        let max_lsb = self.config.max_poc_lsb();
+        if info.idr {
+            self.poc_offset = 0;
+        } else if max_lsb != 0 && self.poc_offset != 0 {
+            // Keep the numbering consistent even when skipping was given up:
+            // pictures after skipped ones must still follow them.
+            match self.shift_au(avcc, self.poc_offset) {
+                Some(patched) => *avcc = patched,
+                None => {
+                    self.broken.get_or_insert("cannot patch the POC");
+                    return;
+                }
+            }
+        }
+        let enc_lsb = info.poc_lsb.map_or(0, |(lsb, _)| lsb);
+        let out_lsb = (enc_lsb + self.poc_offset) % max_lsb.max(1);
+        if info.bipredicted {
+            self.broken.get_or_insert("B slice");
+        } else if !info.reference {
+            self.broken.get_or_insert("non-reference real picture");
+        } else if let (Some(last), false) = (self.last, info.idr || max_lsb == 0) {
+            // The encoder's own step must leave room for the run limit.
+            if (enc_lsb + max_lsb - last.enc_lsb) % max_lsb > ENCODER_POC_STEP {
+                self.broken
+                    .get_or_insert("encoder POC step larger than expected");
+            }
+        }
+        self.last = Some(LastReal {
+            frame_num: info.frame_num,
+            enc_lsb,
+            out_lsb,
+            pts,
+            dts,
+        });
+        self.run = 0;
+        if self.broken.is_none() {
+            self.verified += 1;
+        }
+    }
+
+    /// The access unit with `delta` added to the POC lsb of every slice.
+    fn shift_au(&self, avcc: &[u8], delta: u32) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(avcc.len());
+        for nal in avcc_nals(avcc) {
+            let patched;
+            let nal = if nal[0] & 0x1f == 1 {
+                patched = self.config.shift_poc_lsb(nal, delta)?;
+                &patched[..]
+            } else {
+                nal
+            };
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        Some(out)
+    }
+
+    /// Slots still waiting for a placeholder release.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 }
 
