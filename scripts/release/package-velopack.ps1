@@ -4,8 +4,10 @@
 #   pwsh scripts/release/package-velopack.ps1 -Version 0.2.0
 #
 # Expects `cargo build --release --locked -p clipper-app --bin clipuh` to have
-# run. Writes to -OutDir (default: dist/velopack), which must not exist yet:
-#   clipuh-setup.exe                 installer
+# run, and Inno Setup 6 (see package-wizard.ps1). Writes to -OutDir (default:
+# dist/velopack), which must not exist yet:
+#   clipuh-setup.exe                 setup wizard (Inno Setup) that embeds and
+#                                    runs Velopack's own silent setup
 #   clipuh-setup.exe.sha256          "<hash>  clipuh-setup.exe" (sha256sum -c)
 #   ClipuhApp-<Version>-full.nupkg   package that installed copies download
 #   releases.win.json                feed that installed copies read
@@ -53,7 +55,9 @@ if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE" 
 
 $package = "$packId-$Version-full.nupkg"
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $raw "$packId-win-Setup.exe") -Destination (Join-Path $OutDir 'clipuh-setup.exe')
+& (Join-Path $PSScriptRoot 'package-wizard.ps1') -Version $Version `
+    -VelopackSetup (Join-Path (Resolve-Path -LiteralPath $raw) "$packId-win-Setup.exe") `
+    -Output (Join-Path (Resolve-Path -LiteralPath $OutDir) 'clipuh-setup.exe')
 Copy-Item -LiteralPath (Join-Path $raw $package) -Destination $OutDir
 Copy-Item -LiteralPath (Join-Path $raw 'releases.win.json') -Destination $OutDir
 
