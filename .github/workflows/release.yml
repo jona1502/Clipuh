@@ -123,11 +123,20 @@ jobs:
       - name: Test a real update
         shell: pwsh
         run: ./scripts/release/test-update.ps1
+      # package-velopack.ps1 wraps Velopack's setup in the Inno Setup wizard with
+      # the ISCC.exe preinstalled on windows-latest (it fails if that is missing).
       - name: Build installer and update package
         shell: pwsh
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: ./scripts/release/package-velopack.ps1 -Version $env:VERSION -OutDir dist/velopack
+      # Installs, reinstalls and uninstalls into temporary folders on the runner
+      # and checks that unsafe install folders are refused.
+      - name: Test the installer
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: ./scripts/release/test-installer.ps1 -Setup dist/velopack/clipuh-setup.exe -Version $env:VERSION
       - name: Collect release files
         shell: pwsh
         run: |
@@ -204,8 +213,11 @@ jobs:
 
           Windows 10/11 x64:
 
-          - \`clipuh-setup.exe\` (recommended) installs clipuh for your account. This
-            version can update itself.
+          - \`clipuh-setup.exe\` (recommended) is a setup wizard (German or English) that
+            installs clipuh for your account, without administrator rights. You choose the
+            folder (clipuh goes into a \`ClipuhApp\` folder inside it) and whether to add a
+            desktop shortcut. This version can update itself and is removed in the Windows
+            settings.
           - \`$zip\` is the portable version: unzip it anywhere and run \`clipuh.exe\`.
             It does not update itself.
 
