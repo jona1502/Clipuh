@@ -57,18 +57,29 @@ impl Error for StorageProjectionError {
 
 impl AppConfig {
     /// Projects recording storage use without resolving paths or accessing the filesystem.
+    /// Uses the profile's own bitrate; see [`Self::storage_projection_for_vendor`].
     pub fn storage_projection(&self) -> Result<StorageProjection, StorageProjectionError> {
+        self.storage_projection_for_vendor(None)
+    }
+
+    /// Like [`Self::storage_projection`], with the bitrate the hardware encoder
+    /// of `vendor` (`VEN_xxxx`, see `clipper_encoder::primary_hardware_vendor`)
+    /// is actually configured with ([`H264Tuning::for_vendor`]).
+    pub fn storage_projection_for_vendor(
+        &self,
+        vendor: Option<&str>,
+    ) -> Result<StorageProjection, StorageProjectionError> {
         self.validate()
             .map_err(|error| StorageProjectionError::InvalidConfig(error.to_string()))?;
 
         // Match exhaustively so adding a future codec requires defining its
         // actual rate source instead of silently reusing H.264 assumptions.
         let tuning = match self.video.codec {
-            VideoCodec::H264 => H264Tuning::new(
-                self.recording.quality.into(),
-                self.video.bitrate_mbps,
-                self.video.fps,
-            ),
+            VideoCodec::H264 => {
+                let profile = self.recording.quality.into();
+                H264Tuning::new(profile, self.video.bitrate_mbps, self.video.fps)
+                    .for_vendor(profile, vendor)
+            }
         };
         let video_bps = u64::from(tuning.bitrate_bps);
         let audio_tracks = self.audio.recording_options().encoded_track_count();
