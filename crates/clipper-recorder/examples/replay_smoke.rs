@@ -19,6 +19,9 @@
 //! * `profile`  `performance`, `balanced` or `quality` (default balanced)
 //! * `gate`     1 enables the mic gate and toggles it live at run thirds (default 0)
 //! * `separate` 1 writes isolated source tracks alongside the mix (default 0)
+//! * `games`    `a.exe,b.exe`: record only while one of these programs (or a
+//!   borderless full-screen game) is in the foreground
+//! * `announce` 1 prints the game notice event (default 1)
 #[cfg(windows)]
 fn main() {
     smoke::run();
@@ -117,6 +120,10 @@ mod smoke {
         let mic = number("mic", 0) != 0;
         let gate = number("gate", 0) != 0;
         let separate = number("separate", 0) != 0;
+        let games: Vec<String> = args
+            .get("games")
+            .map(|list| list.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
         let profile = match args.get("profile").map(String::as_str) {
             Some("performance") => QualityProfile::Performance,
             Some("quality") => QualityProfile::Quality,
@@ -206,7 +213,11 @@ mod smoke {
                     memory_limit_bytes: memory,
                     cache_directory: Some(cache.clone()),
                     disk_limit_bytes: disk,
-                    games: Default::default(),
+                    games: clipper_core::recording::GameSettings {
+                        games_only: !games.is_empty(),
+                        announce: number("announce", 1) != 0,
+                        executables: games,
+                    },
                 },
             })
             .expect("send start");
