@@ -66,6 +66,9 @@ pub enum TrayReplay {
     Off,
     Starting,
     On,
+    /// On, but "only while a game is in the foreground" is set and none is:
+    /// nothing is being recorded, the buffer can still be saved.
+    Waiting,
     Stopping,
     /// Replay cannot be toggled right now (e.g. a manual recording runs).
     Unavailable,
@@ -124,6 +127,7 @@ pub fn menu_entries(state: &TrayMenuState) -> Vec<MenuEntry> {
     let (replay_label, replay_enabled, checked) = match state.replay {
         TrayReplay::Off => ("Instant Replay: Off", true, false),
         TrayReplay::On => ("Instant Replay: On", true, true),
+        TrayReplay::Waiting => ("Instant Replay: Waiting for a game", true, true),
         TrayReplay::Starting => ("Instant Replay: Starting…", false, false),
         TrayReplay::Stopping => ("Instant Replay: Stopping…", false, true),
         TrayReplay::Unavailable => ("Instant Replay: Unavailable", false, false),
@@ -163,6 +167,7 @@ pub fn menu_entries(state: &TrayMenuState) -> Vec<MenuEntry> {
 pub fn tooltip(state: &TrayMenuState) -> &'static str {
     match state.replay {
         TrayReplay::On => "clipuh · Instant Replay on",
+        TrayReplay::Waiting => "clipuh · Instant Replay waiting for a game",
         TrayReplay::Starting => "clipuh · Instant Replay starting",
         TrayReplay::Stopping => "clipuh · Instant Replay stopping",
         TrayReplay::Off | TrayReplay::Unavailable => "clipuh · Instant Replay off",
@@ -701,6 +706,12 @@ mod tests {
             find(&s, TrayCommand::ToggleReplay),
             ("Instant Replay: On", true, true)
         );
+        s.replay = TrayReplay::Waiting;
+        assert_eq!(
+            find(&s, TrayCommand::ToggleReplay),
+            ("Instant Replay: Waiting for a game", true, true)
+        );
+        assert_eq!(tooltip(&s), "clipuh · Instant Replay waiting for a game");
         for r in [
             TrayReplay::Starting,
             TrayReplay::Stopping,
