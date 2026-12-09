@@ -3,8 +3,9 @@
 #   pwsh scripts/release/test-installer.ps1 -Setup dist/velopack/clipuh-setup.exe -Version 0.2.0
 #
 # Always (they touch nothing outside a temporary folder):
-#   - the process helper closes a running clipuh gracefully, and does not kill one
-#     that refuses to close,
+#   - the process helper closes a running clipuh through its quit request or, for older
+#     versions, WM_CLOSE, only uses the quit request when no other clipuh runs, and does
+#     not kill one that refuses to close,
 #   - a /DIR that is under Program Files, inside a clipuh installation, or whose
 #     ClipuhApp folder holds other files is refused without touching anything.
 #
@@ -88,9 +89,13 @@ function Invoke-Wizard([string]$Dir, [string]$Log, [string[]]$Extra = @()) {
     Invoke-Tool $Setup $arguments
 }
 
-function Invoke-Helper([string]$Action, [string]$Target, [int]$Timeout = 5) {
+# The helper tests use their own event name: they must never reach a real clipuh's
+# Local\clipuh-quit, whoever runs them.
+$testQuitEvent = "Local\clipuh-test-quit-$([guid]::NewGuid().ToString('N'))"
+function Invoke-Helper([string]$Action, [string]$Target, [int]$Timeout = 5, [int]$QuitTimeout = 3) {
     Invoke-Tool $windowsPowerShell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"",
-        '-Action', $Action, '-Target', "`"$Target`"", '-TimeoutSeconds', $Timeout) 120
+        '-Action', $Action, '-Target', "`"$Target`"", '-TimeoutSeconds', $Timeout,
+        '-QuitTimeoutSeconds', $QuitTimeout, '-QuitEventName', $testQuitEvent) 120
 }
 
 function Wait-Until([scriptblock]$Condition, [int]$Seconds = 60) {
@@ -104,8 +109,9 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds = 60) {
 
 # A stand-in for a running clipuh: a small GUI program (no console window, like
 # clipuh) that shows a form, hides it again (like clipuh in the tray) and closes on
-# WM_CLOSE, unless it is started "stubborn" (then it has no window at all). Compiled once
-# with Windows PowerShell.
+# WM_CLOSE, unless it is started "stubborn" (then it has no window at all), or with a quit
+# event: then it has no window either and exits when that named event is set, like a
+# clipuh that handles the quit request. Compiled once with Windows PowerShell.
 $fakeProgram = Join-Path $work 'fake-clipuh.exe'
 function New-FakeProgram {
     $source = Join-Path $work 'fake-clipuh.cs'
@@ -115,6 +121,13 @@ using System.IO;
 using System.Windows.Forms;
 static class FakeClipuh {
     [STAThread] static void Main(string[] args) {
+        if (args.Length > 2 && args[1] == "event") {
+            System.Threading.EventWaitHandle quit = new System.Threading.EventWaitHandle(
+                false, System.Threading.EventResetMode.AutoReset, args[2]);
+            File.WriteAllText(args[0], "1");
+            quit.WaitOne();
+            return;
+        }
         if (args.Length > 1 && args[1] == "stubborn") {
             // No window that could be closed, like clipuh busy or ignoring the request.
             File.WriteAllText(args[0], "1");
@@ -134,12 +147,13 @@ static class FakeClipuh {
 }
 
 # Starts a copy of the stand-in as $Exe and waits until its window is hidden.
-function Start-FakeClipuh([string]$Exe, [switch]$Stubborn) {
+function Start-FakeClipuh([string]$Exe, [switch]$Stubborn, [string]$QuitEvent) {
     $marker = "$Exe.ready"
     Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     Copy-Item -LiteralPath $fakeProgram -Destination $Exe -Force
     $arguments = @("`"$marker`"")
     if ($Stubborn) { $arguments += 'stubborn' }
+    if ($QuitEvent) { $arguments += 'event', $QuitEvent }
     $process = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru
     $fakes.Add($process)
     Assert (Wait-Until { Test-Path -LiteralPath $marker } 60) 'the stand-in for clipuh is up'
@@ -173,6 +187,33 @@ try {
     Assert (-not $stubborn.HasExited) 'and is not killed'
     $stubborn.Kill()
     $null = $stubborn.WaitForExit(10000)
+
+    # The quit request: a stand-in without windows exits only when the event is set. The
+    # helper uses the event only when no other clipuh runs, so a machine that runs one
+    # (a real clipuh, say) cannot show this.
+    $realClipuhRuns = @(Get-Process clipuh -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.Path -or -not $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+    if ($realClipuhRuns) {
+        Write-Host 'note: another clipuh is running; the quit request cases are skipped.'
+    } else {
+        $listener = Start-FakeClipuh $fakeExe -QuitEvent $testQuitEvent
+        Assert ((Invoke-Helper Close $fake 3 20) -eq 0) 'a clipuh that listens for the quit request is closed through it'
+        Assert ($listener.WaitForExit(10000)) 'and its process is gone'
+    }
+    Assert ((Invoke-Helper Close $fake) -eq 0) 'nothing to close is fine'
+
+    # The event is per session, not per folder: with a clipuh elsewhere it is not used.
+    $elsewhere = New-FakeInstall (Join-Path $work 'elsewhere')
+    $listener = Start-FakeClipuh $fakeExe -QuitEvent $testQuitEvent
+    $other = Start-FakeClipuh (Join-Path $elsewhere 'current\clipuh.exe') -Stubborn
+    $code = Invoke-Helper Close $fake 3
+    Assert ($code -eq 11) "another running clipuh keeps the helper from using the quit request (exit code $code)"
+    Assert (-not $listener.HasExited) 'the clipuh in the install folder was left alone'
+    Assert (-not $other.HasExited) 'and so was the other one'
+    $listener.Kill()
+    $other.Kill()
+    $null = $listener.WaitForExit(10000)
+    $null = $other.WaitForExit(10000)
 
     # ---- refusals that touch nothing --------------------------------------------------
     $foreign = Join-Path $work 'foreign'
@@ -249,6 +290,13 @@ try {
         Assert (-not $stubborn.HasExited) 'and never kills it'
         $stubborn.Kill()
         $null = $stubborn.WaitForExit(10000)
+
+        # A clipuh that handles the quit request (its real event name; only this group
+        # runs it, on a machine without clipuh).
+        $listener = Start-FakeClipuh $realExe -QuitEvent 'Local\clipuh-quit'
+        $code = Invoke-Wizard -Dir $parent -Log (Join-Path $work 'wizard-quit.log') -Extra @('/CLOSEAPPS')
+        Assert ($code -eq 0) "/CLOSEAPPS quits a clipuh through the quit request and reinstalls over it (exit code $code)"
+        Assert $listener.HasExited 'the stand-in is gone'
 
         $graceful = Start-FakeClipuh $realExe
         $code = Invoke-Wizard -Dir $parent -Log (Join-Path $work 'wizard-close.log') -Extra @('/CLOSEAPPS')
