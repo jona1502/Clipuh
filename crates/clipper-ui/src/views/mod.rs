@@ -363,6 +363,11 @@ impl ClipperWindow {
                     RecorderEvent::ReplaySaveFailed { message } => Some(Toast::Failed {
                         message: message.clone(),
                     }),
+                    // Silent overlay notice; the game is in front, so the main
+                    // window is not and the overlay is the only place to show it.
+                    RecorderEvent::GameDetected { name } => {
+                        Some(Toast::Clipping { game: name.clone() })
+                    }
                     _ => None,
                 };
                 let sources_listed = matches!(event, RecorderEvent::SourcesListed(_));
