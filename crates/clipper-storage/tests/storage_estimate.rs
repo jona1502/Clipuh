@@ -36,4 +36,15 @@ memory_limit_megabytes = 64
     assert_eq!(projection.replay.total_bytes, 374_400_000);
     assert_eq!(projection.replay.ram_budget_bytes, 67_108_864);
     assert_eq!(projection.replay.estimated_ssd_bytes, 307_291_136);
+
+    // AMD's Quality encoder gets 1.25x the profile bitrate; others are unchanged.
+    let amd = config
+        .storage_projection_for_vendor(Some("VEN_1002"))
+        .expect("validated projection");
+    assert_eq!(amd.video_bps, 30_000_000);
+    assert_eq!(amd.sizes[1], (30_000_000 + 192_000) * 60 / 8);
+    let nvidia = config
+        .storage_projection_for_vendor(Some("VEN_10DE"))
+        .expect("validated projection");
+    assert_eq!(nvidia, projection);
 }
