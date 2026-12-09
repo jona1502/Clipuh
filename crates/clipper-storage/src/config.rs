@@ -226,6 +226,7 @@ impl AppConfig {
             memory_limit_bytes: u64::from(self.replay.memory_limit_megabytes) * 1024 * 1024,
             cache_directory: Some(cache_directory),
             disk_limit_bytes: u64::from(self.replay.disk_limit_megabytes) * 1024 * 1024,
+            games: Default::default(),
         })
     }
 

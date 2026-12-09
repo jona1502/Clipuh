@@ -239,6 +239,15 @@ impl ReplayState {
         matches!(self.phase, ReplayPhase::Running { .. })
     }
 
+    /// Running, but waiting for a game to come to the foreground.
+    pub fn waiting_for_game(&self) -> bool {
+        self.is_running()
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.waiting_for_game)
+    }
+
     pub fn begin_start(&mut self) {
         self.phase = ReplayPhase::Starting;
         self.status = None;
@@ -383,6 +392,8 @@ impl RecordingState {
             }
             // Save progress and failures surface as toasts.
             RecorderEvent::ReplaySaving | RecorderEvent::ReplaySaveFailed { .. } => {}
+            // The notice is a toast, see `ClipperWindow::new`.
+            RecorderEvent::GameDetected { .. } => {}
             RecorderEvent::ReplaySaved { path, duration } => {
                 self.saved_clips.retain(|clip| clip.path != path);
                 self.saved_clips.insert(0, SavedClip { path, duration });

@@ -206,6 +206,7 @@ mod smoke {
                     memory_limit_bytes: memory,
                     cache_directory: Some(cache.clone()),
                     disk_limit_bytes: disk,
+                    games: Default::default(),
                 },
             })
             .expect("send start");

@@ -130,6 +130,7 @@ mod stress {
             memory_limit_bytes: 32 << 20,
             cache_directory: Some(cache),
             disk_limit_bytes: 4096 << 20,
+            games: Default::default(),
         }
     }
 
