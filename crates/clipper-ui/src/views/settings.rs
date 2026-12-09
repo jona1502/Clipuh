@@ -1519,6 +1519,43 @@ impl ClipperWindow {
                     this.persist_config(cx);
                 },
             ))
+            // Shares the autostart tab stop: every later index is taken.
+            .child(checkbox(
+                t,
+                "settings-replay-games-only",
+                "Only record while a game is in the foreground",
+                Some(
+                    "Instant Replay waits without encoding until a game is in front, so the GPU stays idle on the desktop. Footage already buffered can still be saved.",
+                ),
+                self.config.replay.games_only,
+                true,
+                TAB_AUTOSTART,
+                window,
+                cx,
+                |this, on, cx| {
+                    this.config.replay.games_only = on;
+                    this.persist_config(cx);
+                    this.send_game_settings();
+                },
+            ))
+            .child(checkbox(
+                t,
+                "settings-replay-announce-game",
+                "Show a notice when a game is clipped",
+                Some(
+                    "A silent popup, once per game session, that never takes focus and never makes a sound.",
+                ),
+                self.config.replay.announce_clipping,
+                true,
+                TAB_AUTOSTART,
+                window,
+                cx,
+                |this, on, cx| {
+                    this.config.replay.announce_clipping = on;
+                    this.persist_config(cx);
+                    this.send_game_settings();
+                },
+            ))
             .when(running, |this| {
                 this.child(note(
                     t,

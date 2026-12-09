@@ -722,6 +722,11 @@ impl ClipperWindow {
         }
     }
 
+    /// Tells a running replay about the game detection settings.
+    fn send_game_settings(&mut self) {
+        self.send(RecorderCommand::SetReplayGames(self.config.game_settings()));
+    }
+
     /// Queues a command; a full or closed queue surfaces as an error banner.
     fn send(&mut self, command: RecorderCommand) -> bool {
         match self.handle.send(command) {
