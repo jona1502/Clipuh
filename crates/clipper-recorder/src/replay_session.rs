@@ -110,6 +110,9 @@ pub struct ReplayDiagnostics {
     /// Video slots filled with a repeat of the previous frame (static scene,
     /// dropped or late capture frames).
     pub repeated_frames: u64,
+    /// Of those, the slots filled with a software skip picture (no encoder
+    /// work); the rest went through the hardware encoder again.
+    pub skipped_repeats: u64,
     /// Audio packets re-anchored to their QPC time by the mixer (drift or
     /// discontinuity) and the largest such correction in 48 kHz frames.
     pub audio_resyncs: u64,
@@ -218,6 +221,13 @@ impl ReplaySession {
         let encoder = PacketEncoder::create_with_labels(mf, &d3d, &config, &replay_labels())
             .map_err(|error| encoder_failure(&error))?;
         let encoder_name = encoder.name().to_owned();
+        log(format_args!(
+            "replay: repeated video slots: {}",
+            encoder.skip_unavailable_reason().map_or_else(
+                || "software skip pictures".to_owned(),
+                |why| format!("hardware re-encode ({why})")
+            )
+        ));
 
         // Initialize expensive GPU/codec resources before audio starts,
         // otherwise hardware encoder discovery can overflow the audio rings.
@@ -373,6 +383,7 @@ impl ReplaySession {
             audio_glitch_frames: self.audio.glitched_frames(),
             audio_resyncs: resync.count,
             audio_max_resync_frames: resync.max_frames,
+            skipped_repeats: self.encoder.skip_stats().skipped,
             ..self.diagnostics
         }
     }

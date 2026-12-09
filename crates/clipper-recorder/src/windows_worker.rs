@@ -644,10 +644,11 @@ impl Worker<'_> {
             ));
             // Aggregated A/V timing health (docs/quality/av-sync-audit.md).
             log(format_args!(
-                "replay stop: a/v sync: {} audio re-anchors (largest {} frames at 48 kHz), {} repeated video frames, {} audio frames lost",
+                "replay stop: a/v sync: {} audio re-anchors (largest {} frames at 48 kHz), {} repeated video frames ({} as software skip pictures), {} audio frames lost",
                 diagnostics.audio_resyncs,
                 diagnostics.audio_max_resync_frames,
                 diagnostics.repeated_frames,
+                diagnostics.skipped_repeats,
                 diagnostics.audio_glitch_frames
             ));
         }
