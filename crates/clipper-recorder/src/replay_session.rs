@@ -13,13 +13,17 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use clipper_capture::windows::{CaptureError, CaptureSession, CapturedFrame};
+use clipper_core::game::{GameInfo, GameRules, GameWatch, GateChange, is_game};
 use clipper_core::pipeline::{FramePacer, RateMeter};
-use clipper_core::recording::{CaptureSource, RecorderEndpoint, ReplayOptions, ReplayStatus};
+use clipper_core::recording::{
+    CaptureSource, GameSettings, RecorderEndpoint, ReplayOptions, ReplayStatus,
+};
 use clipper_encoder::backends::media_foundation::{
     EncoderConfig, EncoderError, MediaFoundation, SubmitOutcome,
 };
 use clipper_encoder::backends::packet_encoder::PacketEncoder;
 use clipper_platform::windows::D3DContext;
+use clipper_platform::windows::foreground;
 use clipper_replay::EncodedPacket;
 use clipper_replay::disk::DiskConfig;
 use clipper_replay::error::ReplayError;
@@ -51,6 +55,9 @@ const MAX_REPEATS_PER_PUMP: usize = 16;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the audio track timeline drops what the buffer no longer holds.
 const TIMELINE_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+/// Capture rate while the replay waits for a game: the frames are thrown away,
+/// so WGC only has to keep the newest one fresh.
+const WAITING_CAPTURE_FPS: u32 = 2;
 
 /// A real frame waiting for the repeats that fill the slots before it.
 struct PendingFrame {
@@ -116,6 +123,9 @@ pub struct ReplaySession {
     // Field order is drop order: release the held frame and stop capture
     // first, then the encoder, audio and the buffer, and the device last.
     pending: Option<PendingFrame>,
+    /// Newest frame seen while the replay waits for a game: the picture the
+    /// static-scene repeats start from when it resumes.
+    held: Option<CapturedFrame>,
     capture: CaptureSession,
     encoder: PacketEncoder,
     /// Always present: a replay without sources encodes silence and gains
@@ -127,11 +137,22 @@ pub struct ReplaySession {
     _d3d: D3DContext,
     config: ReplayConfig,
     origin: i64,
+    fps: u32,
     pacer: FramePacer,
     meter: RateMeter,
     counters: Counters,
     started: Instant,
+    /// Since when the session waits for its first video frame (restarted
+    /// when a replay that waited for a game from the start resumes).
+    video_wait: Instant,
     last_prune: Instant,
+    /// "Only while a game is in the foreground" and the game notice.
+    watch: GameWatch,
+    rules: GameRules,
+    /// Since when the replay waits for a game.
+    waiting_since: Option<Instant>,
+    /// A game to announce, taken by the worker.
+    announcement: Option<String>,
     /// Constant frame rate grid of the video.
     timeline: SlotTimeline,
     /// Session time of the first submitted frame.
@@ -171,6 +192,10 @@ impl ReplaySession {
         // Optional (Windows 11 24H2+); older builds keep the WGC default.
         let _ = capture.set_target_fps(recording.fps);
 
+        let watch = GameWatch::new(options.games.games_only, options.games.announce);
+        if watch.waiting() {
+            let _ = capture.set_target_fps(WAITING_CAPTURE_FPS);
+        }
         let (width, height) = capture.size();
         let (output_width, output_height) =
             fit_output_size((width, height), (recording.width, recording.height));
@@ -206,6 +231,7 @@ impl ReplaySession {
         let interval = clipper_core::pipeline::FramePacer::new(recording.fps).interval();
         Ok(Self {
             pending: None,
+            held: None,
             capture,
             encoder,
             audio,
@@ -222,11 +248,17 @@ impl ReplaySession {
                 }),
             },
             origin,
+            fps: recording.fps,
             pacer: FramePacer::with_origin(recording.fps, origin),
             meter: RateMeter::new(),
             counters: Counters::default(),
             started: Instant::now(),
+            video_wait: Instant::now(),
             last_prune: Instant::now(),
+            waiting_since: watch.waiting().then(Instant::now),
+            watch,
+            rules: GameRules::from_names(&options.games.executables),
+            announcement: None,
             timeline: SlotTimeline::new(interval),
             video_start: None,
             diagnostics: ReplayDiagnostics::default(),
@@ -252,6 +284,26 @@ impl ReplaySession {
             buffer.set_duration(duration);
         }
         true
+    }
+
+    /// Applies the game detection settings live. Turning "only while a game is
+    /// in the foreground" off resumes a waiting replay at once.
+    pub fn set_games(&mut self, games: &GameSettings) -> Result<(), Failure> {
+        self.rules = GameRules::from_names(&games.executables);
+        match self.watch.configure(games.games_only, games.announce) {
+            Some(GateChange::Resume) => self.leave_waiting(),
+            _ => Ok(()),
+        }
+    }
+
+    /// "Only while a game is in the foreground" is on and no game is.
+    pub fn waiting_for_game(&self) -> bool {
+        self.watch.waiting()
+    }
+
+    /// The game to announce with a notice, once.
+    pub fn take_announcement(&mut self) -> Option<String> {
+        self.announcement.take()
     }
 
     /// Live gain of one source; ignored when the session does not capture it.
@@ -305,9 +357,10 @@ impl ReplaySession {
             exports_in_flight,
             stats,
         );
+        status.waiting_for_game = self.watch.waiting();
         status.warning = replay_warning(
             status.warning.as_deref(),
-            self.video_start.is_none(),
+            self.video_start.is_none() && !self.watch.waiting(),
             self.diagnostics().audio_glitch_frames,
             self.diagnostics.invalid_packets,
         );
@@ -405,6 +458,10 @@ impl ReplaySession {
 
     /// One bounded service step: frames, repeated frames, audio, packets.
     pub fn pump(&mut self) -> Result<(), Failure> {
+        self.follow_foreground()?;
+        if self.watch.waiting() {
+            return self.pump_waiting();
+        }
         self.skip_stall()?;
         // Cheap while nothing changed; a changed default device replans the
         // sources here, never in a callback and never on a query.
@@ -413,7 +470,7 @@ impl ReplaySession {
         if self.video_start.is_none()
             && !self.encoder.has_frame()
             && self.pending.is_none()
-            && self.started.elapsed() > FIRST_FRAME_TIMEOUT
+            && self.video_wait.elapsed() > FIRST_FRAME_TIMEOUT
         {
             return Err(other_failure("the capture source delivered no frames"));
         }
@@ -483,6 +540,113 @@ impl ReplaySession {
                 "the video encoder stopped producing output",
             ));
         }
+        Ok(())
+    }
+
+    /// Looks at the foreground window now and then ("only while a game is in
+    /// the foreground", the game notice) and acts on what it finds.
+    fn follow_foreground(&mut self) -> Result<(), Failure> {
+        let now = Instant::now();
+        if !self.watch.poll_due(now) {
+            return Ok(());
+        }
+        let window = foreground::foreground_window();
+        let found = is_game(
+            window.as_ref(),
+            foreground::notification_state(),
+            &self.rules,
+        );
+        let game = window.as_ref().filter(|_| found).map(GameInfo::of);
+        let seen = self.watch.observe(now, game.as_ref());
+        match seen.change {
+            Some(GateChange::Pause) => self.enter_waiting()?,
+            Some(GateChange::Resume) => self.leave_waiting()?,
+            None => {}
+        }
+        if let Some(name) = seen.announce {
+            log(format_args!("replay: clipping {name}"));
+            self.announcement = Some(name);
+        }
+        Ok(())
+    }
+
+    /// No game for long enough: stop encoding. Capture, encoder and buffer
+    /// stay; what the buffer holds can still be saved.
+    fn enter_waiting(&mut self) -> Result<(), Failure> {
+        log(format_args!("replay: no game in the foreground; waiting"));
+        // A frame waiting for its slot is not worth a late encoder submit.
+        self.pending = None;
+        if self.video_start.is_some() {
+            // Render the audio up to the end of the video; the rest is not
+            // recorded: from here on audio is read and thrown away.
+            let end = self.timeline.end_ticks();
+            self.audio
+                .pump(&mut self.encoder, false, end)
+                .map_err(other_failure)?;
+        }
+        // Nothing is submitted any more, so no output is due.
+        self.watchdog.output();
+        self.waiting_since = Some(Instant::now());
+        let _ = self.capture.set_target_fps(WAITING_CAPTURE_FPS);
+        Ok(())
+    }
+
+    /// A game is there: encode again, seamlessly. The real time that passed is
+    /// cut out of every timeline exactly like a stalled process (nothing is
+    /// invented for it), so the footage before and after joins without a gap
+    /// in time stamps, and the first new frame is a keyframe. A pause as long
+    /// as the replay length would have pushed all old footage out of a running
+    /// buffer anyway: it starts over instead of splicing a long gone game
+    /// session into a new one.
+    fn leave_waiting(&mut self) -> Result<(), Failure> {
+        let waited = self
+            .waiting_since
+            .take()
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        log(format_args!(
+            "replay: a game is in the foreground; recording again after {:.1} s",
+            waited.as_secs_f64()
+        ));
+        let _ = self.capture.set_target_fps(self.fps);
+        self.video_wait = Instant::now();
+        if let Some(frame) = self.held.take() {
+            // The picture repeats start from must be the current one, not the
+            // one from before the pause.
+            self.encoder
+                .stage(frame.texture(), frame.content_size())
+                .map_err(|error| encoder_failure(&error))?;
+        }
+        if waited >= self.config.duration && self.buffer.take().is_some() {
+            log(format_args!(
+                "replay: old footage is older than the replay length; the buffer starts over"
+            ));
+        }
+        let now = clipper_audio::windows::qpc_now_ticks() - self.origin;
+        let end = self.timeline.end_ticks();
+        if now > end {
+            self.shift_clock(end, now - end)?;
+        }
+        self.encoder.request_keyframe();
+        Ok(())
+    }
+
+    /// One service step while the replay waits for a game: nothing is encoded.
+    /// Capture frames and audio are read and thrown away so nothing backs up;
+    /// the encoder's last packets still reach the buffer.
+    fn pump_waiting(&mut self) -> Result<(), Failure> {
+        self.audio.follow_default_devices();
+        // The newest frame only (capture drops the superseded ones).
+        if let Some(frame) = self
+            .capture
+            .try_next_frame()
+            .map_err(|error| capture_failure(&error))?
+        {
+            self.counters.captured += 1;
+            self.held = Some(frame);
+        }
+        self.audio.discard().map_err(other_failure)?;
+        self.drain_packets()?;
+        self.prune_timeline();
         Ok(())
     }
 
