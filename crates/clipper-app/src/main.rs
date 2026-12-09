@@ -205,16 +205,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(tray, commands)| (tray.handle(), commands.clone()));
     // A later start of clipuh asks this one to show its window.
     let (activations_tx, activations) = async_channel::bounded::<()>(1);
-    let activation_listener =
-        instance_lock
-            .as_ref()
-            .and_then(|lock| match lock.listen(activations_tx) {
-                Ok(listener) => Some(listener),
-                Err(error) => {
-                    log::warn!("activation requests unavailable: {error}");
-                    None
-                }
-            });
+    // The setup wizard asks a running clipuh to exit this way before it replaces
+    // the files. It takes the same path as "Exit clipuh" in the tray menu.
+    let (quit_requests_tx, _quit_requests) = async_channel::bounded::<()>(1);
+    let activation_listener = instance_lock.as_ref().and_then(|lock| {
+        match lock.listen(activations_tx, quit_requests_tx) {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                log::warn!("activation requests unavailable: {error}");
+                None
+            }
+        }
+    });
     let updater = clipper_update::Updater::detect();
     let install_on_exit = clipper_update::InstallOnExit::default();
     let install_request = install_on_exit.clone();
