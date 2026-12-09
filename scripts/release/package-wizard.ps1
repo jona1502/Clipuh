@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 if (-not (Test-Path -LiteralPath $VelopackSetup -PathType Leaf)) { throw "Velopack setup not found: $VelopackSetup" }
-if ([IO.Path]::GetFileNameWithoutExtension($Output) -ne 'clipuh-setup') {
+if ([IO.Path]::GetFileName($Output) -ne 'clipuh-setup.exe') {
     throw "$Output must be named clipuh-setup.exe (the wizard's OutputBaseFilename)"
 }
 
@@ -39,6 +39,10 @@ if (-not $Iscc) {
 if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
     throw 'Inno Setup 6 (ISCC.exe) not found. Install it (winget install JRSoftware.InnoSetup), put ISCC.exe on PATH or pass -Iscc.'
 }
+
+# The script itself refuses Inno Setup older than 6.3 (#if Ver, ArchitecturesAllowed=x64compatible).
+$german = Join-Path (Split-Path -Parent $Iscc) 'Languages\German.isl'
+if (-not (Test-Path -LiteralPath $german -PathType Leaf)) { throw "Inno Setup German language file not found: $german" }
 
 $script = Join-Path $PSScriptRoot 'clipuh-setup.iss'
 $outDir = Split-Path -Parent ([IO.Path]::GetFullPath($Output))
