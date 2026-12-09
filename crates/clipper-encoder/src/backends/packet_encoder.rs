@@ -2222,4 +2222,84 @@ mod tests {
         assert_eq!(packets.len(), 30);
         assert!(packets[0].keyframe);
     }
+
+    /// Moving frames, then a long static stretch, then moving again, through
+    /// the production repeat path. Whatever the encoder, the packet stream
+    /// must keep the invariants (one packet per slot on the slot grid,
+    /// increasing dts, AVCC framing, keyframes on the wall-time grid); where
+    /// the encoder allows skip pictures, most repeated slots must use them.
+    #[test]
+    fn static_repeats_keep_the_packet_invariants_and_mostly_skip_the_encoder() {
+        let Some(env) = env() else { return };
+        let (w, h, fps) = (1280u32, 720u32, 60u32);
+        let config = EncoderConfig {
+            input_width: w,
+            input_height: h,
+            output_width: w,
+            output_height: h,
+            fps,
+            bitrate_mbps: 8,
+            profile: QualityProfile::Balanced,
+        };
+        let Ok(mut encoder) = PacketEncoder::create(&env.mf, &env.d3d, &config, 0) else {
+            return;
+        };
+        encoder.set_skip_repeats(true);
+        let skippable = encoder.skip_unavailable_reason().is_none();
+        let (texture, view) = source(&env.d3d, w, h);
+        let frame = TICKS_PER_SECOND / i64::from(fps);
+        let mut packets = Vec::new();
+        // 1 s moving, 5 s static, 0.5 s moving, 4 s static.
+        let script: Vec<bool> = std::iter::repeat_n(true, 60)
+            .chain(std::iter::repeat_n(false, 300))
+            .chain(std::iter::repeat_n(true, 30))
+            .chain(std::iter::repeat_n(false, 240))
+            .collect();
+        for (slot, moving) in script.iter().enumerate() {
+            let time = slot as i64 * frame;
+            if *moving {
+                draw(&env.d3d, &view, slot as u32, w, h);
+            }
+            loop {
+                let outcome = if *moving {
+                    encoder.submit(&texture, (w, h), time, frame)
+                } else {
+                    encoder.submit_repeat(time, frame)
+                };
+                if outcome.expect("submit") == SubmitOutcome::Submitted {
+                    break;
+                }
+                encoder.poll(&mut packets).expect("poll");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            encoder.poll(&mut packets).expect("poll");
+        }
+        let stats = encoder.skip_stats();
+        encoder.finish(&mut packets).expect("finish");
+        let video: Vec<&EncodedPacket> = packets.iter().filter(|p| p.track == 0).collect();
+        assert_eq!(video.len(), script.len(), "one packet per slot");
+        for (slot, packet) in video.iter().enumerate() {
+            assert_eq!(packet.pts, slot as i64 * frame, "slot grid");
+            assert!(avcc_tiles(&packet.data));
+        }
+        for pair in video.windows(2) {
+            assert!(pair[1].dts > pair[0].dts, "dts must increase");
+        }
+        assert!(video[0].keyframe);
+        let keys: Vec<i64> = video.iter().filter(|p| p.keyframe).map(|p| p.pts).collect();
+        for pair in keys.windows(2) {
+            let gap = (pair[1] - pair[0]) as f64 / TICKS_PER_SECOND as f64;
+            assert!((1.9..=2.1).contains(&gap), "keyframe gap {gap} s");
+        }
+        println!("skip stats {stats:?}, keyframes {keys:?}");
+        if skippable {
+            assert!(stats.enabled);
+            // 540 repeated slots; most of them are skip pictures.
+            assert!(
+                stats.skipped > 400,
+                "only {} of 540 repeats skipped",
+                stats.skipped
+            );
+        }
+    }
 }
