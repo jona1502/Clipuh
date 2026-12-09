@@ -8,6 +8,23 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+### Added
+
+- New optional setting "Only record while a game is in the foreground" (Settings >
+  Replay, off by default). While no game is in front, Instant Replay stops encoding
+  video and audio, so the GPU video encoder goes idle on the desktop. It waits
+  10 seconds after the last game window (a quick alt-tab does not pause it) and
+  resumes within about a second of a game coming back. What is already buffered stays
+  and can still be saved with the hotkey; a clip then continues where the game left
+  off. The capture bar and the tray show "Waiting for game". A game is a borderless
+  or full-screen window covering its monitor; browsers and video players are not.
+  Windowed games can be listed by program name in `config.toml`
+  (`replay.game_executables = ["game.exe"]`).
+- New setting "Show a notice when a game is clipped" (on by default): a silent
+  "Clipping <game>" popup once per game session, whether or not the setting above is
+  on. It never plays a sound, never takes focus from the game and is not shown over
+  exclusive full screen.
+
 ### Changed
 
 - AMD graphics cards: manual recordings now use the same lighter Quality encoder settings
