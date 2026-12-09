@@ -435,8 +435,15 @@ impl Worker<'_> {
                     replay.set_duration(duration);
                 }
             }
-            // Applied by the replay session in a later change.
-            RecorderCommand::SetReplayGames(_) => {}
+            RecorderCommand::SetReplayGames(games) => {
+                let failed = self
+                    .replay
+                    .as_mut()
+                    .and_then(|replay| replay.set_games(&games).err());
+                if let Some(failure) = failed {
+                    self.fail_replay(failure);
+                }
+            }
             // Gain and noise gate settings are live, and so is everything
             // about the sources of an instant replay (see `SetAudioSources`).
             RecorderCommand::SetAudioGain {
@@ -662,6 +669,13 @@ impl Worker<'_> {
             return;
         }
         replay.report_audio(self.endpoint);
+        if let Some(name) = replay.take_announcement() {
+            // Best effort: a notice is not worth blocking for.
+            let _ = self
+                .endpoint
+                .events
+                .try_send(RecorderEvent::GameDetected { name });
+        }
         if replay.source_closed() {
             self.fail_replay(Failure::new(
                 FailureKind::SourceLost,
@@ -739,7 +753,11 @@ impl Worker<'_> {
                 return;
             }
             Err(ReplayError::NotReady) => {
-                let message = "The replay buffer is still filling; try again in a moment.";
+                let message = if replay.waiting_for_game() {
+                    "Nothing was recorded yet: Instant Replay is waiting for a game."
+                } else {
+                    "The replay buffer is still filling; try again in a moment."
+                };
                 reject(self, message.to_owned());
                 return;
             }
