@@ -49,6 +49,8 @@ DisableDirPage=no
 DisableReadyPage=no
 DisableFinishedPage=no
 UsePreviousAppDir=no
+CloseApplications=no
+RestartApplications=no
 Uninstallable=no
 CreateUninstallRegKey=no
 PrivilegesRequired=lowest
@@ -83,6 +85,9 @@ english.ErrIsInstall=The folder "%1" is, or lies inside, a clipuh installation. 
 english.ErrNotFixed=The folder "%1" is not on a fixed local drive (network, removable and missing drives are not supported). Choose another folder.
 english.ErrElsewhere=clipuh is already installed in "%1". Uninstall it first (Windows settings, Apps), then run Setup again.
 english.ErrElsewhereFolder=clipuh is already installed in "%1". Uninstall it first (Windows settings, Apps), or choose the folder "%2" to install over it.
+english.RunningAsk=clipuh is running. Close it and continue?
+english.RunningStuck=clipuh could not be closed automatically. If it keeps running in the notification area, right-click its icon and choose "Exit clipuh" (a running recording is finished properly), then click Retry.
+english.ErrRunning=clipuh is running. Close it (notification area icon, "Exit clipuh") and run Setup again, or start Setup with /CLOSEAPPS to let it try.
 english.ErrOccupied=The folder "%1" already exists and holds other files. They would be deleted when clipuh is uninstalled. Choose another folder.
 english.ErrSetup=The clipuh installation failed (exit code %1).%n%nLog file: %2%n%n%3
 german.DesktopIcon=Desktop-Verknüpfung erstellen
@@ -98,6 +103,9 @@ german.ErrIsInstall=Der Ordner "%1" ist eine clipuh-Installation oder liegt in e
 german.ErrNotFixed=Der Ordner "%1" liegt nicht auf einem lokalen, festen Laufwerk (Netzwerk-, Wechsel- und fehlende Laufwerke werden nicht unterstützt). Wählen Sie einen anderen Ordner.
 german.ErrElsewhere=clipuh ist bereits in "%1" installiert. Deinstallieren Sie es zuerst (Windows-Einstellungen, Apps) und starten Sie das Setup dann erneut.
 german.ErrElsewhereFolder=clipuh ist bereits in "%1" installiert. Deinstallieren Sie es zuerst (Windows-Einstellungen, Apps) oder wählen Sie den Ordner "%2", um darüber zu installieren.
+german.RunningAsk=clipuh läuft gerade. Schließen und fortfahren?
+german.RunningStuck=clipuh konnte nicht automatisch geschlossen werden. Läuft es im Infobereich weiter, klicken Sie mit der rechten Maustaste auf das Symbol und wählen Sie "Exit clipuh" (eine laufende Aufnahme wird sauber beendet). Klicken Sie dann auf Wiederholen.
+german.ErrRunning=clipuh läuft gerade. Beenden Sie es (Symbol im Infobereich, "Exit clipuh") und starten Sie das Setup erneut, oder starten Sie das Setup mit /CLOSEAPPS, damit es das versucht.
 german.ErrOccupied=Der Ordner "%1" existiert bereits und enthält andere Dateien. Sie würden beim Deinstallieren von clipuh gelöscht. Wählen Sie einen anderen Ordner.
 german.ErrSetup=Die Installation von clipuh ist fehlgeschlagen (Exitcode %1).%n%nProtokolldatei: %2%n%n%3
 
@@ -107,6 +115,7 @@ Name: "desktopicon"; Description: "{cm:DesktopIcon}"; Flags: unchecked
 [Files]
 ; Extracted to a temporary folder by [Code], not installed.
 Source: "{#VelopackSetup}"; Flags: dontcopy
+Source: "clipuh-processes.ps1"; Flags: dontcopy
 
 [Icons]
 ; Same target and working folder as Velopack's own Start menu shortcut. Velopack
@@ -122,6 +131,8 @@ const
   AppFolder = 'ClipuhApp';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipuhApp';
   DRIVE_FIXED = 3;
+  // Seconds that the helper waits for a closed clipuh to exit.
+  CloseTimeout = 15;
 
 var
   DirResultLabel: TNewStaticText;
@@ -349,6 +360,84 @@ begin
   end;
 end;
 
+function HasParam(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then
+      Result := True;
+end;
+
+// Runs scripts\release\clipuh-processes.ps1; False if it could not run at all.
+function RunProcessHelper(Action: String; var Code: Integer): Boolean;
+var
+  PowerShell: String;
+begin
+  Result := False;
+  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    Exit;
+  ExtractTemporaryFile('clipuh-processes.ps1');
+  Result := Exec(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{tmp}\clipuh-processes.ps1') + '" -Action ' + Action + ' -Target "' +
+    InstallDir('') + '" -TimeoutSeconds ' + IntToStr(CloseTimeout), '', SW_HIDE,
+    ewWaitUntilTerminated, Code);
+end;
+
+// If the check itself fails, Setup goes on: Velopack then reports a locked folder.
+function ClipuhRunning: Boolean;
+var
+  Code: Integer;
+begin
+  Result := False;
+  if not RunProcessHelper('List', Code) then
+    Log('Could not run the check for a running clipuh')
+  else if Code = 10 then
+    Result := True
+  else if Code <> 0 then
+    Log('The check for a running clipuh failed with exit code ' + IntToStr(Code));
+  if Result then
+    Log('clipuh is running from ' + InstallDir(''));
+end;
+
+// Asks clipuh to close (WM_CLOSE: it never gets killed). With "minimize to tray"
+// on, its window only hides, so this often does nothing.
+procedure CloseClipuh;
+var
+  Code: Integer;
+begin
+  Log('Asking clipuh to close');
+  if not RunProcessHelper('Close', Code) then
+    Log('Could not run the helper that closes clipuh')
+  else
+    Log('The helper that closes clipuh returned ' + IntToStr(Code));
+end;
+
+// Wizard: ask, close, and let the user finish the job through the tray menu.
+function EnsureClipuhClosed: Boolean;
+begin
+  Result := True;
+  if not ClipuhRunning then
+    Exit;
+  if MsgBox(CustomMessage('RunningAsk'), mbConfirmation, MB_YESNO) <> IDYES then
+  begin
+    Result := False;
+    Exit;
+  end;
+  while ClipuhRunning do
+  begin
+    CloseClipuh;
+    if ClipuhRunning then
+      if MsgBox(CustomMessage('RunningStuck'), mbError, MB_RETRYCANCEL) <> IDRETRY then
+      begin
+        Result := False;
+        Exit;
+      end;
+  end;
+end;
+
 procedure UpdateDirResult;
 begin
   DirResultLabel.Caption := CustomMessage('DirResult') + #13#10 + InstallDir('');
@@ -403,7 +492,10 @@ begin
       MsgBox(Reason, mbError, MB_OK);
       Result := False;
     end;
-  end;
+  end
+  else if CurPageID = wpReady then
+    // Cancel keeps the user on this page.
+    Result := EnsureClipuhClosed;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -414,12 +506,26 @@ begin
     Result := Result + NewLine + NewLine + MemoTasksInfo;
 end;
 
-// Also runs for /VERYSILENT /DIR=..., which skips the pages above.
+// Also runs for /VERYSILENT /DIR=..., which skips the pages above. A running
+// clipuh fails the install, unless /CLOSEAPPS is given and it closes in time.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := ValidateTarget;
   if Result <> '' then
+  begin
     Log('Refusing to install: ' + Result);
+    Exit;
+  end;
+  if ClipuhRunning then
+  begin
+    if WizardSilent and HasParam('/CLOSEAPPS') then
+      CloseClipuh;
+    if ClipuhRunning then
+    begin
+      Result := CustomMessage('ErrRunning');
+      Log('Refusing to install: clipuh is running');
+    end;
+  end;
 end;
 
 function LastChars(const Text: String; Count: Integer): String;
