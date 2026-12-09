@@ -18,8 +18,17 @@ use crate::theme::ActiveTheme;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Toast {
     Saving,
-    Saved { path: PathBuf, duration: Duration },
-    Failed { message: String },
+    Saved {
+        path: PathBuf,
+        duration: Duration,
+    },
+    Failed {
+        message: String,
+    },
+    /// A game is being clipped (once per game session). Never makes a sound.
+    Clipping {
+        game: String,
+    },
 }
 
 /// What to do for one toast request.
@@ -64,7 +73,7 @@ fn sound_for(toast: &Toast) -> Option<SoundKind> {
     match toast {
         Toast::Saved { .. } => Some(SoundKind::Success),
         Toast::Failed { .. } => Some(SoundKind::Error),
-        Toast::Saving => None,
+        Toast::Saving | Toast::Clipping { .. } => None,
     }
 }
 
@@ -80,6 +89,8 @@ fn plan(
     let secs = u64::from(settings.duration_seconds);
     let (hide_after, sound) = match toast {
         Toast::Saving => (SAVING_TIMEOUT, false),
+        // Silent whatever the sound setting says: it must not disturb a game.
+        Toast::Clipping { .. } => (Duration::from_secs(secs), false),
         Toast::Saved { .. } => (Duration::from_secs(secs), settings.sound),
         Toast::Failed { .. } if !settings.notify_on_failure => return None,
         Toast::Failed { .. } => (Duration::from_secs(secs + 2), settings.sound),
@@ -287,18 +298,27 @@ fn compact(b: Stateful<Div>) -> Stateful<Div> {
 impl Render for ToastView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.theme();
-        let (title, description, tone): (&str, SharedString, Tone) = match &self.toast {
+        let (title, description, tone): (SharedString, SharedString, Tone) = match &self.toast {
             Toast::Saving => (
-                "Saving clip…",
+                "Saving clip…".into(),
                 "Writing the last seconds of your replay.".into(),
                 Tone::Warning,
             ),
             Toast::Saved { duration, .. } => (
-                "Clip saved",
+                "Clip saved".into(),
                 format!("Last {} seconds captured", duration.as_secs()).into(),
                 Tone::Success,
             ),
-            Toast::Failed { message } => ("Clip not saved", message.clone().into(), Tone::Danger),
+            Toast::Failed { message } => (
+                "Clip not saved".into(),
+                message.clone().into(),
+                Tone::Danger,
+            ),
+            Toast::Clipping { game } => (
+                format!("Clipping {game}").into(),
+                "Instant Replay is recording this game.".into(),
+                Tone::Success,
+            ),
         };
 
         let mut actions = div()
@@ -450,6 +470,25 @@ mod tests {
         st.notify_on_failure = false;
         assert_eq!(plan(&failed(), &st, false), None);
         assert!(plan(&saved(), &st, false).is_some());
+    }
+
+    #[test]
+    fn game_notice_is_always_silent_and_never_over_exclusive_fullscreen() {
+        let clipping = Toast::Clipping {
+            game: "Some Game".into(),
+        };
+        assert_eq!(sound_for(&clipping), None);
+        // Sound on, failures on: still no sound.
+        let shown = plan(&clipping, &s(), false).expect("shown");
+        assert!(shown.show_window && !shown.play_sound);
+        assert_eq!(shown.hide_after, Duration::from_secs(5));
+        // The master switch turns it off, exclusive full screen hides the
+        // window (and there is no sound to play instead).
+        let mut off = s();
+        off.enabled = false;
+        assert_eq!(plan(&clipping, &off, false), None);
+        let hidden = plan(&clipping, &s(), true).expect("planned");
+        assert!(!hidden.show_window && !hidden.play_sound);
     }
 
     #[test]
