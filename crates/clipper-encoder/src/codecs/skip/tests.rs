@@ -5,9 +5,7 @@ use super::*;
 /// 4-bit frame_num, POC type 0 with a 5-bit lsb, four reference frames,
 /// CABAC, deblocking control present, cropping.
 const AMD_MAIN_SPS: &str = "674d042ae8a03c0113f2ffe00020002810000003001000000788f0884658";
-
 const AMD_HIGH_SPS: &str = "6764042aacd140780227e5ffc00040005020000003002000000f11e1108cb0";
-
 const AMD_PPS: &str = "68ee3c80";
 
 fn hex(text: &str) -> Vec<u8> {
@@ -339,6 +337,8 @@ fn header(config: &SkipConfig, avcc: &[u8]) -> SliceInfo {
     config.inspect(avcc_nals(avcc)[0]).unwrap()
 }
 
+const SLOT: i64 = 166_667;
+
 #[test]
 fn inspect_reads_real_slice_headers() {
     let config = amd();
@@ -388,6 +388,403 @@ fn poc_patch_keeps_every_other_bit_and_survives_emulation_prevention() {
             );
         }
     }
+}
+
+#[test]
+fn real_pictures_after_skipped_ones_get_a_shifted_poc() {
+    let config = amd();
+    let mut seq = SkipSequencer::new(config.clone());
+    let mut out = Vec::new();
+    for (index, (idr, frame_num, lsb)) in [(true, 0, 0), (false, 1, 2), (false, 2, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let pts = index as i64 * SLOT;
+        seq.submit_real(pts);
+        let mut au = real_au(&config, idr, frame_num, lsb);
+        seq.real_output(&mut au, pts, pts, &mut out);
+    }
+    assert!(seq.ready());
+    // Three skipped slots, then a real picture (encoder numbering 3, 6).
+    for slot in 3..6 {
+        seq.submit_skip(slot * SLOT, SLOT);
+    }
+    seq.submit_real(6 * SLOT);
+    // Everything before the real picture in flight was output: the skip
+    // pictures can be placed now (decode order: they precede it).
+    seq.release_ready(&mut out);
+    assert_eq!(out.len(), 3);
+    let mut au = real_au(&config, false, 3, 6);
+    seq.real_output(&mut au, 6 * SLOT, 6 * SLOT, &mut out);
+    assert_eq!(out.len(), 3);
+    for (index, packet) in out.iter().enumerate() {
+        // frame_num 3 (after the last real picture's 2), POC lsb 5, 6, 7
+        // right after the real picture's 4.
+        assert_eq!(
+            read_skip(&config, &packet.avcc[4..]),
+            (3, 5 + index as u32, 8160)
+        );
+        assert_eq!(packet.pts, (3 + index as i64) * SLOT);
+        assert_eq!(packet.dts, packet.pts);
+    }
+    // The real picture's lsb moved from 6 to 9; frame_num is unchanged.
+    let info = header(&config, &au);
+    assert_eq!((info.frame_num, info.poc_lsb.map(|p| p.0)), (3, Some(9)));
+    assert_eq!(seq.skipped(), 3);
+    // The next real picture carries the same shift; an IDR resets it.
+    let mut au = real_au(&config, false, 4, 8);
+    seq.submit_real(7 * SLOT);
+    seq.real_output(&mut au, 7 * SLOT, 7 * SLOT, &mut out);
+    assert_eq!(header(&config, &au).poc_lsb.map(|p| p.0), Some(11));
+    let mut au = real_au(&config, true, 0, 0);
+    seq.submit_real(8 * SLOT);
+    seq.real_output(&mut au, 8 * SLOT, 8 * SLOT, &mut out);
+    assert_eq!(header(&config, &au).poc_lsb.map(|p| p.0), Some(0));
+    let mut au = real_au(&config, false, 1, 2);
+    seq.submit_real(9 * SLOT);
+    seq.real_output(&mut au, 9 * SLOT, 9 * SLOT, &mut out);
+    assert_eq!(header(&config, &au).poc_lsb.map(|p| p.0), Some(2));
+}
+
+#[test]
+fn skip_slots_wait_for_earlier_real_pictures_in_flight() {
+    let config = amd();
+    let mut seq = SkipSequencer::new(config.clone());
+    let mut out = Vec::new();
+    // Real pictures 0 and 1 in flight, then a skip slot, then picture 3.
+    seq.submit_real(0);
+    seq.submit_real(SLOT);
+    seq.submit_skip(2 * SLOT, SLOT);
+    seq.submit_real(3 * SLOT);
+    let mut au = real_au(&config, true, 0, 0);
+    seq.real_output(&mut au, 0, 0, &mut out);
+    seq.release_ready(&mut out);
+    assert!(out.is_empty(), "picture 1 is still in the encoder");
+    assert_eq!(seq.waiting(), 1);
+    let mut au = real_au(&config, false, 1, 2);
+    seq.real_output(&mut au, SLOT, SLOT, &mut out);
+    assert!(out.is_empty(), "picture 3 is submitted but not output");
+    seq.release_ready(&mut out);
+    // The skip slot (pts 2) precedes picture 3 (pts 3), which is the only
+    // one still in flight: the skip picture can be placed now.
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].pts, 2 * SLOT);
+    assert_eq!(read_skip(&config, &out[0].avcc[4..]), (2, 3, 8160));
+}
+
+#[test]
+fn nothing_is_skipped_before_two_real_pictures_were_checked() {
+    let config = amd();
+    let mut seq = SkipSequencer::new(config.clone());
+    let mut out = Vec::new();
+    assert!(!seq.ready());
+    seq.submit_real(0);
+    let mut au = real_au(&config, true, 0, 0);
+    seq.real_output(&mut au, 0, 0, &mut out);
+    assert!(!seq.ready());
+    seq.submit_real(SLOT);
+    let mut au = real_au(&config, false, 1, 2);
+    seq.real_output(&mut au, SLOT, SLOT, &mut out);
+    assert!(seq.ready());
+}
+
+#[test]
+fn non_reference_or_unparsable_real_pictures_stop_skipping() {
+    let config = amd();
+    let mut seq = SkipSequencer::new(config.clone());
+    let mut out = Vec::new();
+    for (index, (idr, frame_num, lsb)) in [(true, 0, 0), (false, 1, 2)].into_iter().enumerate() {
+        let mut au = real_au(&config, idr, frame_num, lsb);
+        let pts = index as i64 * SLOT;
+        seq.submit_real(pts);
+        seq.real_output(&mut au, pts, pts, &mut out);
+    }
+    assert!(seq.ready());
+    // nal_ref_idc = 0.
+    let mut au = real_au(&config, false, 2, 4);
+    au[4] &= 0x1f;
+    seq.submit_real(2 * SLOT);
+    seq.real_output(&mut au, 2 * SLOT, 2 * SLOT, &mut out);
+    assert!(!seq.ready());
+    assert_eq!(seq.broken(), Some("non-reference real picture"));
+
+    let mut seq = SkipSequencer::new(config.clone());
+    let mut garbage = vec![0, 0, 0, 2, 0x41, 0x00];
+    seq.submit_real(0);
+    seq.real_output(&mut garbage, 0, 0, &mut out);
+    assert_eq!(seq.broken(), Some("unparsable slice header"));
+
+    // An encoder step above the assumed one leaves no room for the run limit.
+    let mut seq = SkipSequencer::new(config.clone());
+    for (index, (idr, frame_num, lsb)) in [(true, 0, 0), (false, 1, 4)].into_iter().enumerate() {
+        let mut au = real_au(&config, idr, frame_num, lsb);
+        let pts = index as i64 * SLOT;
+        seq.submit_real(pts);
+        seq.real_output(&mut au, pts, pts, &mut out);
+    }
+    assert_eq!(seq.broken(), Some("encoder POC step larger than expected"));
+}
+
+// ---- whole-stream model -----------------------------------------------------
+
+/// What a conforming decoder derives from the packets: the frame_num rule
+/// (7.4.3), POC type 0 (8.2.1.1) with its growth requirement in output
+/// order, and the picture a P_Skip copy shows (the latest reference picture,
+/// 8.2.4.2.1).
+struct Decoder {
+    config: SkipConfig,
+    prev_ref_frame_num: u32,
+    prev_poc_msb: i64,
+    prev_poc_lsb: i64,
+    reference: Option<u32>,
+    last_poc: Option<i64>,
+    shown: Vec<u32>,
+    idr_slots: Vec<i64>,
+}
+
+impl Decoder {
+    fn new(config: SkipConfig) -> Self {
+        Self {
+            config,
+            prev_ref_frame_num: 0,
+            prev_poc_msb: 0,
+            prev_poc_lsb: 0,
+            reference: None,
+            last_poc: None,
+            shown: Vec::new(),
+            idr_slots: Vec::new(),
+        }
+    }
+
+    /// `content` is the source frame a real picture shows; `None` marks a
+    /// skip picture.
+    fn decode(&mut self, avcc: &[u8], slot: i64, content: Option<u32>) {
+        let nal = avcc_nals(avcc)[0];
+        let max_frame_num = self.config.max_frame_num();
+        let (idr, reference, frame_num, lsb) = match content {
+            None => {
+                let (frame_num, lsb, _) = read_skip(&self.config, nal);
+                (false, false, frame_num, i64::from(lsb))
+            }
+            Some(_) => {
+                let info = self.config.inspect(nal).unwrap();
+                (
+                    info.idr,
+                    info.reference,
+                    info.frame_num,
+                    i64::from(info.poc_lsb.unwrap().0),
+                )
+            }
+        };
+        let max_lsb = i64::from(self.config.max_poc_lsb());
+        if idr {
+            assert_eq!(frame_num, 0);
+            self.prev_poc_msb = 0;
+            self.prev_poc_lsb = 0;
+            self.last_poc = None;
+            self.idr_slots.push(slot);
+        } else {
+            assert_eq!(
+                frame_num,
+                (self.prev_ref_frame_num + 1) % max_frame_num,
+                "frame_num rule at slot {slot}"
+            );
+        }
+        let msb = if idr {
+            0
+        } else if lsb < self.prev_poc_lsb && self.prev_poc_lsb - lsb >= max_lsb / 2 {
+            self.prev_poc_msb + max_lsb
+        } else if lsb > self.prev_poc_lsb && lsb - self.prev_poc_lsb > max_lsb / 2 {
+            self.prev_poc_msb - max_lsb
+        } else {
+            self.prev_poc_msb
+        };
+        let poc = msb + lsb;
+        if let Some(last) = self.last_poc {
+            assert!(
+                poc > last,
+                "POC must grow in decode order at slot {slot} ({last} -> {poc})"
+            );
+        }
+        self.last_poc = Some(poc);
+        if reference {
+            self.prev_poc_msb = msb;
+            self.prev_poc_lsb = lsb;
+            self.prev_ref_frame_num = frame_num;
+            self.reference = content;
+        }
+        self.shown.push(match content {
+            Some(id) => id,
+            None => self.reference.expect("skip picture needs a reference"),
+        });
+    }
+}
+
+type Pending = (i64, bool, u32);
+
+struct Model {
+    config: SkipConfig,
+    gop: u32,
+    seq: SkipSequencer,
+    packets: Vec<(i64, Vec<u8>, Option<u32>)>,
+    frame_num: u32,
+    lsb: u32,
+    since_idr: u32,
+}
+
+impl Model {
+    /// The model encoder: an IDR on its first picture, every `gop` pictures
+    /// and when forced; frame_num and lsb advance per picture.
+    fn output(&mut self, queue: &mut VecDeque<Pending>, keep: usize) {
+        while queue.len() > keep {
+            let (pts, force, id) = queue.pop_front().unwrap();
+            let idr = force || self.since_idr == 0 || self.since_idr >= self.gop;
+            if idr {
+                self.frame_num = 0;
+                self.lsb = 0;
+                self.since_idr = 0;
+            }
+            let mut au = real_au(&self.config, idr, self.frame_num, self.lsb);
+            let mut released = Vec::new();
+            self.seq.real_output(&mut au, pts, pts, &mut released);
+            self.seq.release_ready(&mut released);
+            let (before, after) = released.split_at(released.partition_point(|s| s.pts < pts));
+            for skip in before {
+                self.packets.push((skip.pts, skip.avcc.clone(), None));
+            }
+            self.packets.push((pts, au, Some(id)));
+            for skip in after {
+                self.packets.push((skip.pts, skip.avcc.clone(), None));
+            }
+            self.frame_num = (self.frame_num + 1) % self.config.max_frame_num();
+            self.lsb = (self.lsb + 2) % self.config.max_poc_lsb().max(1);
+            self.since_idr += 1;
+        }
+    }
+}
+
+/// Drives schedule + sequencer + model encoder over `slots` slots and checks
+/// what a decoder would see. `is_static(slot)` repeats the previous frame.
+/// Returns the slots that carried an IDR and the number of skip pictures.
+fn simulate(
+    config: &SkipConfig,
+    gop: u32,
+    slots: u32,
+    is_static: impl Fn(u32) -> bool,
+    latency: usize,
+) -> (Vec<i64>, u64) {
+    let mut schedule = Schedule::new(gop);
+    let mut model = Model {
+        config: config.clone(),
+        gop,
+        seq: SkipSequencer::new(config.clone()),
+        packets: Vec::new(),
+        frame_num: 0,
+        lsb: 0,
+        since_idr: 0,
+    };
+    let mut queue: VecDeque<Pending> = VecDeque::new();
+    let (mut next_id, mut current) = (0u32, 0u32);
+    let mut expected = Vec::new();
+    for slot in 0..slots {
+        let pts = i64::from(slot) * SLOT;
+        let mut encode = |force: bool, id: u32, model: &mut Model| {
+            model.seq.submit_real(pts);
+            queue.push_back((pts, force, id));
+        };
+        if slot == 0 || !is_static(slot) {
+            next_id += 1;
+            current = next_id;
+            let force = schedule.plan_real();
+            schedule.commit_real(force);
+            encode(force, current, &mut model);
+        } else {
+            match schedule.plan_repeat(model.seq.ready(), config.max_run()) {
+                RepeatPlan::Skip => {
+                    schedule.commit_skip();
+                    model.seq.submit_skip(pts, SLOT);
+                }
+                RepeatPlan::Encode { force_key } => {
+                    schedule.commit_real(force_key);
+                    encode(force_key, current, &mut model);
+                }
+            }
+        }
+        expected.push(current);
+        model.output(&mut queue, latency);
+    }
+    model.output(&mut queue, 0);
+    let mut rest = Vec::new();
+    model.seq.release_all(&mut rest);
+    for skip in rest {
+        model.packets.push((skip.pts, skip.avcc, None));
+    }
+    // Every slot produced exactly one packet, in order.
+    assert_eq!(model.packets.len() as u32, slots);
+    let mut decoder = Decoder::new(config.clone());
+    for (slot, (pts, avcc, content)) in model.packets.iter().enumerate() {
+        assert_eq!(*pts, slot as i64 * SLOT, "packet order and timestamps");
+        decoder.decode(avcc, slot as i64, *content);
+    }
+    // Each slot shows the latest source frame at or before it.
+    assert_eq!(decoder.shown, expected, "pictures shown");
+    (decoder.idr_slots, model.seq.skipped())
+}
+
+#[test]
+fn static_scene_is_skipped_with_valid_numbering_and_a_wall_time_gop() {
+    let config = amd();
+    for latency in [0, 1, 3] {
+        let (idrs, skipped) = simulate(&config, 120, 1200, |slot| slot > 3, latency);
+        assert_eq!(
+            idrs,
+            (0..10).map(|i| i * 120).collect::<Vec<i64>>(),
+            "keyframes stay on the 120-slot grid (latency {latency})"
+        );
+        // 13 of every 14 slots, minus the keyframes.
+        assert!(skipped > 1000, "latency {latency}: skipped {skipped}");
+    }
+}
+
+#[test]
+fn mixed_content_keeps_every_decoder_rule() {
+    let config = amd();
+    let mut seed = 7u32;
+    let pattern: Vec<bool> = (0..3000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            !(seed >> 24).is_multiple_of(7)
+        })
+        .collect();
+    for latency in [0, 2, 4] {
+        let (idrs, skipped) = simulate(&config, 120, 3000, |slot| pattern[slot as usize], latency);
+        assert!(skipped > 500);
+        for pair in idrs.windows(2) {
+            assert!(pair[1] - pair[0] <= 120, "keyframe distance");
+        }
+    }
+    // Long static stretches with a few moving frames in between.
+    for latency in [0, 3] {
+        let (_, skipped) = simulate(&config, 120, 5000, |slot| slot % 900 > 5, latency);
+        assert!(skipped > 3000);
+    }
+}
+
+#[test]
+fn long_static_runs_alternate_with_real_pictures_to_keep_the_poc_range() {
+    let config = amd();
+    let (_, skipped) = simulate(&config, 240, 480, |slot| slot > 1, 0);
+    // 13 skips and one real picture per 14 slots.
+    assert!(skipped >= 13 * 30, "skipped {skipped}");
+    assert!(skipped <= 480 / 14 * 13 + 13);
+}
+
+#[test]
+fn moving_content_is_never_forced_or_skipped() {
+    let config = amd();
+    let (idrs, skipped) = simulate(&config, 120, 600, |_| false, 1);
+    assert_eq!(skipped, 0);
+    assert_eq!(idrs, vec![0, 120, 240, 360, 480]);
 }
 
 #[test]
