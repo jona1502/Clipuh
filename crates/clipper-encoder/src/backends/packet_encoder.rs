@@ -15,6 +15,12 @@
 //! `METransformHaveOutput` triggers `ProcessOutput`. Events are drained with
 //! `MF_EVENT_FLAG_NO_WAIT` from `submit`, `poll` and `finish`; nothing blocks.
 //!
+//! Repeated slots (static scene, slow game): [`PacketEncoder::submit_repeat`]
+//! queues a software-built all-skip P picture instead of converting and
+//! encoding the staged frame again; see [`crate::codecs::skip`] and
+//! `docs/performance/replay-skip-repeats.md`. Unsupported streams fall back to
+//! the hardware encode; `CLIPUH_SKIP_REPEATS=0` turns it off.
+//!
 //! Audio path: one synchronous Microsoft AAC encoder MFT per track.
 //!
 //! Audio track labels: track 1 is "Mix", then "Desktop", "Microphone" and
@@ -48,6 +54,7 @@ use super::media_foundation::{
     hardware_h264_encoders, has_attribute, map_error, map_format_error, set_codec_property,
     video_type,
 };
+use crate::codecs::skip::{RepeatPlan, Schedule, SkipConfig, SkipPacket, SkipSequencer};
 use crate::codecs::{H264Profile, H264Tuning};
 
 /// Pooled NV12 textures (bounds GPU memory; in flight inside the encoder).
@@ -1152,6 +1159,54 @@ pub struct PacketEncoder {
     ready: VecDeque<EncodedPacket>,
     scratch: Vec<EncodedPacket>,
     submitted: u64,
+    skip_wanted: bool,
+    skip: Option<SkipRuntime>,
+    skip_note: Option<&'static str>,
+    encoded_repeats: u64,
+}
+
+/// Environment variable that turns software skip pictures off (`0`, `off`,
+/// `false`, `no`) for A/B measurements; every repeated slot is then encoded
+/// by the hardware again.
+pub const SKIP_REPEATS_ENV: &str = "CLIPUH_SKIP_REPEATS";
+
+fn skip_repeats_wanted() -> bool {
+    std::env::var(SKIP_REPEATS_ENV).map_or(true, |value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// State of the software skip pictures (see [`crate::codecs::skip`]).
+struct SkipRuntime {
+    seq: SkipSequencer,
+    schedule: Schedule,
+    max_run: u32,
+}
+
+/// How repeated video slots were filled so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkipStats {
+    /// Skip pictures are in use (stream supported and not given up).
+    pub enabled: bool,
+    /// Repeated slots filled with a software skip picture (no encoder work).
+    pub skipped: u64,
+    /// Repeated slots that went through the hardware encoder anyway
+    /// (before skipping was verified, forced keyframes, run limit, fallback).
+    pub encoded: u64,
+}
+
+fn skip_packet(skip: SkipPacket) -> EncodedPacket {
+    EncodedPacket {
+        track: StreamLayout::VIDEO_TRACK,
+        pts: skip.pts,
+        dts: skip.dts,
+        duration: skip.duration,
+        keyframe: false,
+        data: Arc::from(skip.avcc),
+    }
 }
 
 impl PacketEncoder {
@@ -1241,6 +1296,10 @@ impl PacketEncoder {
             ready: VecDeque::new(),
             scratch: Vec::new(),
             submitted: 0,
+            skip_wanted: skip_repeats_wanted(),
+            skip: None,
+            skip_note: None,
+            encoded_repeats: 0,
         };
         if let Some((sps, pps)) = encoder.video.sequence_header.clone() {
             encoder.set_layout(sps, pps);
@@ -1329,14 +1388,86 @@ impl PacketEncoder {
         self.layout.clone()
     }
 
+    /// Decides whether repeated slots can be filled with software skip
+    /// pictures for this stream and returns the extra PPS they need.
+    fn prepare_skip(&mut self, sps: &[u8], pps: &[u8]) -> Vec<Vec<u8>> {
+        self.skip = None;
+        self.skip_note = None;
+        let note = if !self.skip_wanted {
+            Some("disabled")
+        } else if self.video.b_frames > 0 {
+            Some("B-frames are enabled")
+        } else if !self.video.force_key {
+            Some("the encoder cannot force keyframes")
+        } else {
+            None
+        };
+        if let Some(note) = note {
+            self.skip_note = Some(note);
+            return Vec::new();
+        }
+        match SkipConfig::new(sps, pps) {
+            Ok(config) => {
+                let extra = config.extra_pps().map(<[u8]>::to_vec).into_iter().collect();
+                self.skip = Some(SkipRuntime {
+                    max_run: config.max_run(),
+                    schedule: Schedule::new(self.video.gop_frames),
+                    seq: SkipSequencer::new(config),
+                });
+                extra
+            }
+            Err(unsupported) => {
+                self.skip_note = Some(unsupported.0);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Turns the software skip pictures for repeated slots on or off. Only
+    /// effective before the first frame was submitted (it changes the stream
+    /// description); the default follows [`SKIP_REPEATS_ENV`].
+    pub fn set_skip_repeats(&mut self, enabled: bool) {
+        if self.submitted > 0 {
+            return;
+        }
+        self.skip_wanted = enabled;
+        let video = self
+            .layout
+            .as_ref()
+            .and_then(StreamLayout::video)
+            .map(|track| track.codec.clone());
+        if let Some(CodecConfig::H264 { sps, pps, .. }) = video {
+            self.set_layout(sps, pps);
+        }
+    }
+
+    /// How repeated slots were filled so far.
+    pub fn skip_stats(&self) -> SkipStats {
+        SkipStats {
+            enabled: self
+                .skip
+                .as_ref()
+                .is_some_and(|skip| skip.seq.broken().is_none()),
+            skipped: self.skip.as_ref().map_or(0, |skip| skip.seq.skipped()),
+            encoded: self.encoded_repeats,
+        }
+    }
+
+    /// Why repeated slots are not (or no longer) skipped, if so.
+    pub fn skip_unavailable_reason(&self) -> Option<&'static str> {
+        self.skip_note
+            .or_else(|| self.skip.as_ref().and_then(|skip| skip.seq.broken()))
+    }
+
     fn set_layout(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+        let extra_pps = self.prepare_skip(&sps, &pps);
         let mut tracks = vec![TrackInfo {
             codec: CodecConfig::H264 {
                 width: self.size.0,
                 height: self.size.1,
                 sps,
                 pps,
-                extra_pps: Vec::new(),
+                extra_pps,
             },
             label: "Video".to_owned(),
         }];
@@ -1367,14 +1498,34 @@ impl PacketEncoder {
             if self.layout.is_none() {
                 continue;
             }
+            let mut avcc = unit.avcc;
+            if let Some(skip) = &mut self.skip {
+                if self.video.dts.depth > 0 {
+                    // The encoder reorders pictures despite "no B-frames":
+                    // decode order is not output order, skipping is unsafe.
+                    skip.seq.give_up("the encoder reorders pictures (B-frames)");
+                }
+                // Skip pictures submitted before this one go first; this
+                // picture's POC may have to follow them.
+                let mut before = Vec::new();
+                skip.seq
+                    .real_output(&mut avcc, unit.pts, unit.dts, &mut before);
+                self.ready.extend(before.into_iter().map(skip_packet));
+            }
             self.ready.push_back(EncodedPacket {
                 track: StreamLayout::VIDEO_TRACK,
                 pts: unit.pts,
                 dts: unit.dts,
                 duration: unit.duration,
                 keyframe: unit.idr || unit.clean_point,
-                data: Arc::from(unit.avcc),
+                data: Arc::from(avcc),
             });
+        }
+        // Skip pictures whose real predecessors are all out.
+        if let Some(skip) = &mut self.skip {
+            let mut ready = Vec::new();
+            skip.seq.release_ready(&mut ready);
+            self.ready.extend(ready.into_iter().map(skip_packet));
         }
     }
 
@@ -1401,12 +1552,34 @@ impl PacketEncoder {
         sample_time: i64,
         duration: i64,
     ) -> Result<SubmitOutcome, EncoderError> {
-        self.queue(Some((texture, content_size)), sample_time, duration, false)
+        let force_key = self
+            .skip
+            .as_ref()
+            .is_some_and(|skip| skip.schedule.plan_real());
+        let outcome = self.queue(
+            Some((texture, content_size)),
+            sample_time,
+            duration,
+            force_key,
+        )?;
+        if outcome == SubmitOutcome::Submitted
+            && let Some(skip) = &mut self.skip
+        {
+            skip.schedule.commit_real(force_key);
+        }
+        Ok(outcome)
     }
 
-    /// Queues the most recently staged frame again (static scene fill)
-    /// without another copy of the source. Same outcomes as
+    /// Fills a slot with the most recently staged frame again (static scene
+    /// fill) without another copy of the source. Same outcomes as
     /// [`Self::submit`]; an error when nothing was staged yet.
+    ///
+    /// Normally no encoder work happens: the slot becomes an all-skip P
+    /// picture built in software (see [`crate::codecs::skip`]) that decodes to
+    /// exactly the previous picture. The frame goes through the hardware
+    /// again when the stream does not allow that (unsupported parameter
+    /// sets, B-frames, the first pictures, a keyframe that is due, the POC
+    /// run limit) or [`SKIP_REPEATS_ENV`] turned it off.
     pub fn submit_repeat(
         &mut self,
         sample_time: i64,
@@ -1415,7 +1588,32 @@ impl PacketEncoder {
         if !self.has_frame() {
             return Err(EncoderError::UnsupportedFormat("no frame to repeat".into()));
         }
-        self.queue(None, sample_time, duration, false)
+        let plan = self
+            .skip
+            .as_ref()
+            .map(|skip| skip.schedule.plan_repeat(skip.seq.ready(), skip.max_run));
+        let force_key = match plan {
+            Some(RepeatPlan::Skip) => {
+                // Keep the encoder's events flowing, then queue the slot.
+                self.video.pump(&mut self.raw)?;
+                if let Some(skip) = &mut self.skip {
+                    skip.schedule.commit_skip();
+                    skip.seq.submit_skip(sample_time, duration);
+                }
+                self.absorb();
+                return Ok(SubmitOutcome::Submitted);
+            }
+            Some(RepeatPlan::Encode { force_key }) => force_key,
+            None => false,
+        };
+        let outcome = self.queue(None, sample_time, duration, force_key)?;
+        if outcome == SubmitOutcome::Submitted {
+            self.encoded_repeats += 1;
+            if let Some(skip) = &mut self.skip {
+                skip.schedule.commit_real(force_key);
+            }
+        }
+        Ok(outcome)
     }
 
     /// GPU-copies `texture` into the staging texture without encoding it, so
@@ -1489,6 +1687,9 @@ impl PacketEncoder {
             return Err(map_error(error));
         }
         self.video.pending.push_back((slot.sample, force_key));
+        if let Some(skip) = &mut self.skip {
+            skip.seq.submit_real(sample_time);
+        }
         self.submitted += 1;
         self.video.feed_pending()?;
         Ok(SubmitOutcome::Submitted)
@@ -1557,6 +1758,11 @@ impl PacketEncoder {
             }
         }
         self.absorb();
+        if let Some(skip) = &mut self.skip {
+            let mut rest = Vec::new();
+            skip.seq.release_all(&mut rest);
+            self.ready.extend(rest.into_iter().map(skip_packet));
+        }
         for index in 0..self.audio.len() {
             let mut scratch = std::mem::take(&mut self.scratch);
             self.audio[index].drain(index as u8 + 1, &mut scratch)?;
