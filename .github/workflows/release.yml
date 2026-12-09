@@ -101,6 +101,8 @@ jobs:
       (needs.checks.result == 'success' ||
        (github.event_name == 'pull_request' && needs.checks.result == 'skipped'))
     runs-on: windows-latest
+    # The installer tests start real setups; a hang must not eat six hours.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
