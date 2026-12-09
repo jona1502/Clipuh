@@ -125,16 +125,27 @@ updates. The wizard is not uninstallable and writes no uninstall entry of its ow
 
   A reinstall over an existing clipuh install in the same folder is allowed.
 - **A running clipuh:** it would lock the folder. In the wizard, the Ready page asks "clipuh
-  is running. Close it and continue?" and asks clipuh to close (`WM_CLOSE` to its windows, see
-  [`clipuh-processes.ps1`](../scripts/release/clipuh-processes.ps1); it never kills a
-  process, and only looks at `clipuh.exe` inside the folder being installed into). clipuh
-  quits on that only when "minimize to tray" is off: by default the window just hides, and
-  clipuh has no other outside quit request. The wizard then asks the user to choose "Exit
-  clipuh" in the tray menu (which finishes a running recording properly) and click Retry;
-  Cancel stays on the Ready page. A silent install fails with exit code 7 while clipuh runs,
-  unless `/CLOSEAPPS` is given, which makes the same close request and waits 15 seconds. Inno
-  Setup's own `CloseApplications` (Restart Manager) is switched off: it ends applications
-  through `WM_ENDSESSION` and forced termination, which clipuh does not handle gracefully.
+  is running. Close it and continue?" and then asks clipuh to exit
+  ([`clipuh-processes.ps1`](../scripts/release/clipuh-processes.ps1); it never kills a
+  process, and only looks at `clipuh.exe` inside the folder being installed into):
+  1. **Quit request:** the helper sets the named event `Local\clipuh-quit`
+     (`single_instance::request_quit`), which clipuh listens on from the version that added
+     it. clipuh then takes the same path as "Exit clipuh" in the tray menu: an active
+     recording is finished, the hotkey and tray icon are released, the lock is dropped last.
+     The helper waits up to 30 seconds. It uses the event only if every `clipuh.exe` of the
+     session lives in the install folder, because the event is per session, not per folder.
+     The event is in the session's `Local\` namespace with the default security descriptor:
+     any process of the same user can ask clipuh to exit, which is no more power than
+     sending input to its tray icon; other users cannot.
+  2. **Older versions** (no such event): `WM_CLOSE` to every window of the process, waiting
+     15 seconds. That quits clipuh only when "minimize to tray" is off; by default the window
+     just hides. The wizard then asks the user to choose "Exit clipuh" in the tray menu and
+     click Retry; Cancel stays on the Ready page.
+
+  A silent install fails with exit code 7 while clipuh runs, unless `/CLOSEAPPS` is given,
+  which makes the same exit request (up to 45 seconds in all). Inno Setup's own
+  `CloseApplications` (Restart Manager) is switched off: it ends applications through
+  `WM_ENDSESSION` and forced termination, which clipuh does not handle gracefully.
 - **Uninstall:** in the Windows settings (Velopack's entry). It deletes the whole `ClipuhApp`
   folder; settings, logs and clips are stored elsewhere and are not touched.
 - **Desktop shortcut:** optional (off by default). It points at `ClipuhApp\current\clipuh.exe`
