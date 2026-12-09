@@ -52,8 +52,9 @@ fn source_label(selected: Option<(SourceKind, &str)>, was_selected: bool) -> Sou
 }
 
 /// Label and tone of the replay switch for each engine phase.
-fn replay_label(phase: &ReplayPhase, failed: bool) -> &'static str {
+fn replay_label(phase: &ReplayPhase, failed: bool, waiting: bool) -> &'static str {
     match phase {
+        ReplayPhase::Running { .. } if waiting => "Waiting for game",
         ReplayPhase::Off if failed => "Replay failed",
         ReplayPhase::Off => "Replay off",
         ReplayPhase::Starting => "Starting…",
@@ -248,7 +249,7 @@ impl ClipperWindow {
     fn bar_replay(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let replay = &self.recording.replay;
         let failed = replay.error.is_some();
-        let label = replay_label(&replay.phase, failed);
+        let label = replay_label(&replay.phase, failed, replay.waiting_for_game());
         let busy = matches!(replay.phase, ReplayPhase::Starting | ReplayPhase::Stopping);
         // The switch shows what the engine reports, never a local guess.
         let on = matches!(
@@ -329,13 +330,23 @@ mod tests {
 
     #[test]
     fn replay_label_follows_engine_phase() {
-        assert_eq!(replay_label(&ReplayPhase::Off, false), "Replay off");
-        assert_eq!(replay_label(&ReplayPhase::Off, true), "Replay failed");
-        assert_eq!(replay_label(&ReplayPhase::Starting, false), "Starting…");
+        assert_eq!(replay_label(&ReplayPhase::Off, false, false), "Replay off");
+        assert_eq!(
+            replay_label(&ReplayPhase::Off, true, false),
+            "Replay failed"
+        );
+        assert_eq!(
+            replay_label(&ReplayPhase::Starting, false, false),
+            "Starting…"
+        );
         let running = ReplayPhase::Running {
             encoder: "NVENC".into(),
         };
-        assert_eq!(replay_label(&running, false), "Replay active");
-        assert_eq!(replay_label(&ReplayPhase::Stopping, false), "Stopping…");
+        assert_eq!(replay_label(&running, false, false), "Replay active");
+        assert_eq!(replay_label(&running, false, true), "Waiting for game");
+        assert_eq!(
+            replay_label(&ReplayPhase::Stopping, false, false),
+            "Stopping…"
+        );
     }
 }
