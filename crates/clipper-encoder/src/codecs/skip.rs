@@ -621,5 +621,80 @@ fn avcc_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Submission side: which slots get a skip picture
+// ---------------------------------------------------------------------------
+
+/// What to do with a repeated slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeatPlan {
+    /// Emit a software skip picture.
+    Skip,
+    /// Run the real encoder; `force_key` asks it for an IDR picture.
+    Encode { force_key: bool },
+}
+
+/// Keeps keyframes on the wall-time grid. The encoder counts a GOP in frames
+/// it received; skipped slots never reach it, so after a static stretch its
+/// own IDR would come late. A real picture is forced to be an IDR when a GOP
+/// worth of slots has passed since the last IDR; whatever the encoder does by
+/// itself is mirrored (an IDR every `gop` real frames), so a stream without
+/// skipped slots is never forced.
+#[derive(Clone, Debug)]
+pub struct Schedule {
+    gop: u32,
+    slots: u32,
+    reals: u32,
+    run: u32,
+}
+
+impl Schedule {
+    pub fn new(gop_frames: u32) -> Self {
+        let gop = gop_frames.max(1);
+        // The first real frame is an IDR by itself.
+        Self {
+            gop,
+            slots: 0,
+            reals: gop,
+            run: 0,
+        }
+    }
+
+    /// Whether the next real picture must be forced to be an IDR.
+    pub fn plan_real(&self) -> bool {
+        self.reals < self.gop && self.slots >= self.gop
+    }
+
+    /// A real picture with the outcome of `plan_real` was handed to the
+    /// encoder.
+    pub fn commit_real(&mut self, forced: bool) {
+        if forced || self.reals >= self.gop {
+            self.slots = 0;
+            self.reals = 0;
+        }
+        self.slots += 1;
+        self.reals += 1;
+        self.run = 0;
+    }
+
+    /// How to fill the next repeated slot; `can_skip` is the caller's
+    /// verdict on everything else (stream supported, enough real pictures
+    /// seen). Pure: commit the outcome with `commit_real` or `commit_skip`.
+    pub fn plan_repeat(&self, can_skip: bool, max_run: u32) -> RepeatPlan {
+        if can_skip && self.slots < self.gop && self.run < max_run {
+            RepeatPlan::Skip
+        } else {
+            RepeatPlan::Encode {
+                force_key: self.plan_real(),
+            }
+        }
+    }
+
+    pub fn commit_skip(&mut self) {
+        self.slots += 1;
+        self.run += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests;
