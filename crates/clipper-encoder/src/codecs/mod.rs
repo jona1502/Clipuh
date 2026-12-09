@@ -3,6 +3,8 @@
 //! Backends translate [`H264Tuning`] into encoder-specific properties and
 //! skip properties the active hardware encoder rejects.
 
+pub mod skip;
+
 use clipper_core::recording::QualityProfile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
