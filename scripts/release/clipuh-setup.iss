@@ -131,7 +131,9 @@ const
   AppFolder = 'ClipuhApp';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipuhApp';
   DRIVE_FIXED = 3;
-  // Seconds that the helper waits for a closed clipuh to exit.
+  // Seconds that the helper waits for clipuh to exit after the quit request (a
+  // running recording is finished first) and after WM_CLOSE (older versions).
+  QuitTimeout = 30;
   CloseTimeout = 15;
 
 var
@@ -382,7 +384,8 @@ begin
   ExtractTemporaryFile('clipuh-processes.ps1');
   Result := Exec(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
     ExpandConstant('{tmp}\clipuh-processes.ps1') + '" -Action ' + Action + ' -Target "' +
-    InstallDir('') + '" -TimeoutSeconds ' + IntToStr(CloseTimeout), '', SW_HIDE,
+    InstallDir('') + '" -TimeoutSeconds ' + IntToStr(CloseTimeout) + ' -QuitTimeoutSeconds ' +
+    IntToStr(QuitTimeout), '', SW_HIDE,
     ewWaitUntilTerminated, Code);
 end;
 
@@ -402,8 +405,9 @@ begin
     Log('clipuh is running from ' + InstallDir(''));
 end;
 
-// Asks clipuh to close (WM_CLOSE: it never gets killed). With "minimize to tray"
-// on, its window only hides, so this often does nothing.
+// Asks clipuh to exit and waits (it never gets killed): through its quit request,
+// which does what "Exit clipuh" in the tray menu does, or for older versions
+// through WM_CLOSE, which with "minimize to tray" on only hides its window.
 procedure CloseClipuh;
 var
   Code: Integer;
