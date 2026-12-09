@@ -43,9 +43,10 @@ use windows::core::{GUID, Interface};
 use windows_core::BOOL;
 
 use super::media_foundation::{
-    EncoderConfig, EncoderError, MediaFoundation, ReturnCallback, Shared, Slot, SubmitOutcome,
-    apply_codec_properties, build_sample, codec_properties, hardware_h264_encoders, has_attribute,
-    map_error, map_format_error, video_type,
+    EncoderConfig, EncoderError, MediaFoundation, Property, ReturnCallback, Shared, Slot,
+    SubmitOutcome, apply_codec_properties, build_sample, codec_properties, codec_supports,
+    hardware_h264_encoders, has_attribute, map_error, map_format_error, set_codec_property,
+    video_type,
 };
 use crate::codecs::{H264Profile, H264Tuning};
 
@@ -532,13 +533,20 @@ struct VideoStage {
     provides_samples: bool,
     output_size: u32,
     credits: u32,
-    pending: VecDeque<IMFSample>,
+    /// Frames waiting for an input credit; the flag asks the encoder for an
+    /// IDR picture on that frame.
+    pending: VecDeque<(IMFSample, bool)>,
     drained: bool,
     converter: Converter,
     pool: Nv12Pool,
     sequence_header: Option<(Vec<u8>, Vec<u8>)>,
     dts: DtsAssigner,
     frame_ticks: i64,
+    codec_api: Option<ICodecAPI>,
+    /// The encoder accepts `CODECAPI_AVEncVideoForceKeyFrame`.
+    force_key: bool,
+    b_frames: u32,
+    gop_frames: u32,
     // Keeps the DXGI device manager alive as long as the transform.
     _manager: IMFDXGIDeviceManager,
 }
@@ -700,6 +708,10 @@ impl VideoStage {
                 .map_err(win)?;
 
             let frame_ticks = TICKS_PER_SECOND / i64::from(config.fps.max(1));
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            let force_key = codec_api
+                .as_ref()
+                .is_some_and(|api| codec_supports(api, &CODECAPI_AVEncVideoForceKeyFrame));
             Ok(Self {
                 sequence_header: sequence_header(&transform),
                 transform,
@@ -717,6 +729,10 @@ impl VideoStage {
                 },
                 dts: DtsAssigner::new(tuning.b_frames as usize, frame_ticks),
                 frame_ticks,
+                codec_api,
+                force_key,
+                b_frames: tuning.b_frames,
+                gop_frames: tuning.gop_frames,
                 _manager: manager,
             })
         }
@@ -746,10 +762,14 @@ impl VideoStage {
 
     fn feed_pending(&mut self) -> Result<(), EncoderError> {
         while self.credits > 0 {
-            let Some(sample) = self.pending.pop_front() else {
+            let Some((sample, force_key)) = self.pending.pop_front() else {
                 break;
             };
             self.credits -= 1;
+            if force_key && let Some(api) = &self.codec_api {
+                // Applies to the next frame the encoder receives: this one.
+                set_codec_property(api, &CODECAPI_AVEncVideoForceKeyFrame, Property::U32(1));
+            }
             // SAFETY: valid sample and transform; a credit exists. Our own
             // reference is dropped right after, so the MFT's release is the
             // last one and returns the pooled sample via the callback.
@@ -1381,7 +1401,7 @@ impl PacketEncoder {
         sample_time: i64,
         duration: i64,
     ) -> Result<SubmitOutcome, EncoderError> {
-        self.queue(Some((texture, content_size)), sample_time, duration)
+        self.queue(Some((texture, content_size)), sample_time, duration, false)
     }
 
     /// Queues the most recently staged frame again (static scene fill)
@@ -1395,7 +1415,7 @@ impl PacketEncoder {
         if !self.has_frame() {
             return Err(EncoderError::UnsupportedFormat("no frame to repeat".into()));
         }
-        self.queue(None, sample_time, duration)
+        self.queue(None, sample_time, duration, false)
     }
 
     /// GPU-copies `texture` into the staging texture without encoding it, so
@@ -1431,6 +1451,7 @@ impl PacketEncoder {
         source: Option<(&ID3D11Texture2D, (u32, u32))>,
         sample_time: i64,
         duration: i64,
+        force_key: bool,
     ) -> Result<SubmitOutcome, EncoderError> {
         self.video.pump(&mut self.raw)?;
         self.absorb();
@@ -1467,7 +1488,7 @@ impl PacketEncoder {
             self.video.pool.shared.lock().push(slot);
             return Err(map_error(error));
         }
-        self.video.pending.push_back(slot.sample);
+        self.video.pending.push_back((slot.sample, force_key));
         self.submitted += 1;
         self.video.feed_pending()?;
         Ok(SubmitOutcome::Submitted)

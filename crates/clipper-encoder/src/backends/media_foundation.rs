@@ -462,6 +462,20 @@ pub(crate) fn apply_codec_properties(transform: &IMFTransform, properties: &[(GU
     }
 }
 
+/// `true` when the encoder reports support for `key` (`IsSupported` returns
+/// S_OK; S_FALSE means unsupported, which windows-rs' `Result` would hide).
+pub(crate) fn codec_supports(api: &ICodecAPI, key: &GUID) -> bool {
+    // SAFETY: valid ICodecAPI and key; the raw HRESULT is only compared.
+    unsafe { (Interface::vtable(api).IsSupported)(Interface::as_raw(api), key).0 == 0 }
+}
+
+/// Sets one scalar property; `false` if the encoder rejects it.
+pub(crate) fn set_codec_property(api: &ICodecAPI, key: &GUID, property: Property) -> bool {
+    let value = property.variant();
+    // SAFETY: valid ICodecAPI; `value` is a live scalar VARIANT.
+    unsafe { api.SetValue(key, &value).is_ok() }
+}
+
 struct Pool {
     textures: Vec<ID3D11Texture2D>,
     shared: Arc<Shared>,
