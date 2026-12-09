@@ -63,19 +63,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = Vec::new();
     std::fs::File::open(input)?.read_to_end(&mut raw)?;
     let mut cur = Cursor(&raw);
-    if cur.take(4)? != b"CLPK" || cur.u32()? != 1 {
-        return Err("not a CLPK v1 dump".into());
+    if cur.take(4)? != b"CLPK" {
+        return Err("not a CLPK dump".into());
+    }
+    let version = cur.u32()?;
+    if !(1..=2).contains(&version) {
+        return Err("unsupported CLPK version".into());
     }
     let width = cur.u32()?;
     let height = cur.u32()?;
     let sps = cur.bytes()?;
     let pps = cur.bytes()?;
+    let mut extra_pps = Vec::new();
+    if version >= 2 {
+        for _ in 0..cur.u8()? {
+            extra_pps.push(cur.bytes()?);
+        }
+    }
     let mut tracks = vec![TrackInfo {
         codec: CodecConfig::H264 {
             width,
             height,
             sps,
             pps,
+            extra_pps,
         },
         label: "Video".into(),
     }];

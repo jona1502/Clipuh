@@ -930,6 +930,7 @@ mod tests {
             height: 1080,
             sps: vec![0x67, 0x64, 0x00, 0x28, 0xac],
             pps: vec![0x68, 0xee, 0x3c, 0x80],
+            extra_pps: Vec::new(),
         };
         layout
     }

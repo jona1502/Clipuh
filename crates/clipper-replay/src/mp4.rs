@@ -199,16 +199,20 @@ struct Built<'a> {
     chunks: Vec<Chunk>,
 }
 
-fn avc_config(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, ReplayError> {
-    if sps.len() < 4 || pps.is_empty() {
+fn avc_config(sps: &[u8], pps: &[u8], extra_pps: &[Vec<u8>]) -> Result<Vec<u8>, ReplayError> {
+    if sps.len() < 4 || pps.is_empty() || extra_pps.iter().any(Vec::is_empty) {
         return Err(invalid("missing or truncated SPS/PPS"));
     }
     let sps_len = u16::try_from(sps.len()).map_err(|_| invalid("SPS too large"))?;
-    let pps_len = u16::try_from(pps.len()).map_err(|_| invalid("PPS too large"))?;
+    let pps_count = u8::try_from(1 + extra_pps.len()).map_err(|_| invalid("too many PPS"))?;
     let mut w = W::default();
     w.u8(1).u8(sps[1]).u8(sps[2]).u8(sps[3]);
     w.u8(0xFF).u8(0xE1).u16(sps_len).bytes(sps);
-    w.u8(1).u16(pps_len).bytes(pps);
+    w.u8(pps_count);
+    for set in std::iter::once(pps).chain(extra_pps.iter().map(Vec::as_slice)) {
+        let len = u16::try_from(set.len()).map_err(|_| invalid("PPS too large"))?;
+        w.u16(len).bytes(set);
+    }
     if matches!(sps[1], 100 | 110 | 122 | 144) {
         // 4:2:0, 8 bit luma/chroma (what the NV12 encoder path produces).
         w.u8(0xFD).u8(0xF8).u8(0xF8).u8(0);
@@ -259,6 +263,7 @@ fn sample_entry(track_id: u32, built: &Built<'_>) -> Result<Vec<u8>, ReplayError
             height,
             sps,
             pps,
+            extra_pps,
         } => {
             let (Ok(w16), Ok(h16)) = (u16::try_from(*width), u16::try_from(*height)) else {
                 return Err(invalid("video dimensions out of range"));
@@ -266,7 +271,7 @@ fn sample_entry(track_id: u32, built: &Built<'_>) -> Result<Vec<u8>, ReplayError
             w.zeros(16).u16(w16).u16(h16);
             w.u32(0x0048_0000).u32(0x0048_0000).u32(0).u16(1);
             w.zeros(32).u16(0x0018).u16(0xFFFF);
-            w.bytes(&avc_config(sps, pps)?);
+            w.bytes(&avc_config(sps, pps, extra_pps)?);
             Ok(make_box(b"avc1", &w.0))
         }
         CodecConfig::Aac {
@@ -1128,6 +1133,7 @@ mod tests {
             height: 16,
             sps: vec![0x67],
             pps: vec![0x68],
+            extra_pps: Vec::new(),
         };
         let plan = plan_clip(&layout(0), &simple_gops(0), ms(2000), ms(6000)).unwrap();
         let mut out = Vec::new();
@@ -1141,5 +1147,28 @@ mod tests {
         assert_eq!(convert(166_667, 90_000), 1500);
         assert_eq!(convert(-1, 90_000), 0);
         let _ = test_support::AUDIO_DUR;
+    }
+
+    #[test]
+    fn avcc_record_carries_every_parameter_set() {
+        let sps = [0x67, 0x64, 0x00, 0x28, 0xac];
+        let pps = [0x68, 0xee, 0x3c, 0x80];
+        let twin = vec![0x68, 0xce, 0x3c, 0x80];
+        let one = avc_config(&sps, &pps, &[]).unwrap();
+        let two = avc_config(&sps, &pps, std::slice::from_ref(&twin)).unwrap();
+        // box header (8) + version, profile, compat, level, 0xFF, 0xE1,
+        // sps length (2) and the SPS, then numOfPictureParameterSets.
+        let at = 8 + 6 + 2 + sps.len();
+        assert_eq!(one[at], 1);
+        assert_eq!(two[at], 2);
+        let first = at + 1;
+        assert_eq!(&two[first..first + 2], &[0, pps.len() as u8]);
+        assert_eq!(&two[first + 2..first + 2 + pps.len()], &pps);
+        let second = first + 2 + pps.len();
+        assert_eq!(&two[second..second + 2], &[0, twin.len() as u8]);
+        assert_eq!(&two[second + 2..second + 2 + twin.len()], &twin[..]);
+        // High profile: the chroma/bit depth extension follows the sets.
+        assert_eq!(&two[second + 2 + twin.len()..], &[0xFD, 0xF8, 0xF8, 0]);
+        assert!(avc_config(&sps, &pps, &[Vec::new()]).is_err());
     }
 }
