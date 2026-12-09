@@ -128,9 +128,14 @@ Constant frame rate: the video timeline is a grid of slots of one frame
 interval (`SlotTimeline`). A real frame goes to slot `round(sample_time / I)`
 and is submitted at `slot * I`; a frame whose slot is already taken is
 discarded (counted); every empty slot before it is filled with a repeat of the
-previous frame (GPU `CopySubresourceRegion` copy only, no readback; at most 16
-repeats per iteration, the real frame stays pending and the rest carries
-over). Output is therefore exactly the configured fps (59.9-60.1 measured by
+previous frame (at most 16 repeats per iteration, the real frame stays pending
+and the rest carries over). A repeat is a software-built all-skip P picture
+(`clipper-encoder` `codecs::skip`, `docs/performance/replay-skip-repeats.md`):
+no GPU conversion and no encoder call; the stream carries a CAVLC twin of the
+encoder's PPS (`CodecConfig::H264::extra_pps`) for it, at most 13 skip pictures
+come in a row before a real repeat is encoded, and a keyframe due by wall time
+is forced through the encoder. Unsupported streams, B-frames and
+`CLIPUH_SKIP_REPEATS=0` use a hardware re-encode as before. Output is therefore exactly the configured fps (59.9-60.1 measured by
 `probe_clip`), also for 17-59 fps content.
 
 First frame: until the first video frame exists, audio is read and discarded
