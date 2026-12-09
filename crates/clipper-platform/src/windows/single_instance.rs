@@ -296,4 +296,60 @@ mod tests {
         let listener = lock.listen(tx, quit_tx).unwrap();
         drop(listener); // joins; would hang if the stop event were ignored
     }
+
+    #[test]
+    fn quit_request_reaches_the_listener_and_not_the_activation() {
+        let name = unique_name();
+        let Instance::Primary(lock) = acquire(&name).unwrap() else {
+            panic!("expected the first instance");
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let (quit_tx, quit_rx) = async_channel::bounded(1);
+        let listener = lock.listen(tx, quit_tx).unwrap();
+        assert!(request_quit(&name).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while quit_rx.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline, "no quit request");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "a quit request is not an activation"
+        );
+        drop(listener);
+        drop(lock);
+    }
+
+    #[test]
+    fn quit_request_before_listening_is_kept() {
+        let name = unique_name();
+        let Instance::Primary(lock) = acquire(&name).unwrap() else {
+            panic!("expected the first instance");
+        };
+        assert!(request_quit(&name).unwrap());
+        let (tx, _rx) = async_channel::bounded(1);
+        let (quit_tx, quit_rx) = async_channel::bounded(1);
+        let _listener = lock.listen(tx, quit_tx).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while quit_rx.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline, "request lost");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn quit_request_without_an_instance_reports_it() {
+        assert!(!request_quit(&unique_name()).unwrap());
+    }
+
+    #[test]
+    fn a_later_start_does_not_keep_the_quit_request_alive() {
+        let name = unique_name();
+        let first = acquire(&name).unwrap();
+        let second = acquire(&name).unwrap();
+        assert!(matches!(second, Instance::AlreadyRunning(_)));
+        drop(first);
+        drop(second);
+        assert!(!request_quit(&name).unwrap());
+    }
 }
