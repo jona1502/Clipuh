@@ -175,7 +175,7 @@ the AAC encoders are idle.
   Never a game: the desktop, taskbar, task switcher, start menu and the other
   shell windows, clipuh itself, and full-screen browsers, video players and
   slide shows (`QUNS_BUSY` is deliberately not used: F11 in a browser sets it).
-  `replay.game_executables` (hand-edited in `config.toml`) lists programs that
+  `replay.game_executables` (hand-edited in `settings.toml`) lists programs that
   always count while their window is in front: the answer for windowed games,
   the one known gap, and for a browser game.
 * Hysteresis (`ReplayGate`): a game for 750 ms resumes, no game for 10 s

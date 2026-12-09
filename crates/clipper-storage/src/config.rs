@@ -391,7 +391,7 @@ pub struct ReplaySettings {
     pub announce_clipping: bool,
     /// Programs (`game.exe`) that always count as a game while in front, for
     /// windowed games the full-screen detection cannot see. No settings page:
-    /// edit `config.toml`.
+    /// edit `settings.toml`.
     pub game_executables: Vec<String>,
 }
 
