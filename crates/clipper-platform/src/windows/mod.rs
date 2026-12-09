@@ -3,6 +3,7 @@
 
 pub mod dialog;
 pub mod disk;
+pub mod foreground;
 pub mod hotkey;
 pub mod notify;
 pub mod shell;
