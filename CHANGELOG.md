@@ -40,8 +40,9 @@ process: [docs/versioning.md](docs/versioning.md).
   Folders under Program Files or Windows, network and removable drives, folders you cannot
   write to, an existing `ClipuhApp` folder with other files in it, and a second install in
   another folder while clipuh is already installed are refused. If clipuh is running, the
-  setup asks to close it (it never forces it to quit; with the tray icon on, use "Exit
-  clipuh" in the tray menu).
+  setup asks to close it and clipuh exits the same way as with "Exit clipuh" in the tray
+  menu, so a running recording is finished first. The setup never forces it to quit;
+  clipuh versions before this one have to be exited from the tray menu.
 
 ## [0.2.0-rc.1] - 2026-12-09
 
