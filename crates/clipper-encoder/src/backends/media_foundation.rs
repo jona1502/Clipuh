@@ -407,6 +407,22 @@ pub(crate) fn video_type(
     }
 }
 
+/// The tuning to apply when the encoder the sink writer really instantiated
+/// belongs to another vendor than predicted; `None` when the prediction held.
+fn retune(
+    base: &H264Tuning,
+    profile: QualityProfile,
+    predicted: Option<&str>,
+    actual: Option<&str>,
+) -> Option<H264Tuning> {
+    let same = match (predicted, actual) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    };
+    (!same).then(|| base.for_vendor(profile, actual))
+}
+
 /// Finds the encoder MFT the sink writer instantiated for `stream`.
 fn find_encoder(writer: &IMFSinkWriter, stream: u32) -> Option<IMFTransform> {
     let ex: IMFSinkWriterEx = writer.cast().ok()?;
@@ -615,7 +631,19 @@ impl HardwareEncoder {
             return Err(EncoderError::UnsupportedFormat(detail));
         }
 
-        match Self::create_inner(d3d, config, path, &detail, listed_name, audio_tracks) {
+        // The sink writer picks its own encoder; the first NV12-capable one
+        // of the sorted list is what it normally gets. That is only a
+        // prediction, checked against the real MFT in `create_inner`.
+        let vendor = hardware_encoder_vendor(mf);
+        match Self::create_inner(
+            d3d,
+            config,
+            path,
+            &detail,
+            listed_name,
+            vendor.as_deref(),
+            audio_tracks,
+        ) {
             Ok(encoder) => Ok(encoder),
             Err(error) => {
                 let _ = std::fs::remove_file(path);
@@ -630,9 +658,11 @@ impl HardwareEncoder {
         path: &Path,
         detail: &str,
         listed_name: String,
+        predicted_vendor: Option<&str>,
         audio_tracks: usize,
     ) -> Result<Self, EncoderError> {
-        let tuning = H264Tuning::new(config.profile, config.bitrate_mbps, config.fps);
+        let base = H264Tuning::new(config.profile, config.bitrate_mbps, config.fps);
+        let tuning = base.for_vendor(config.profile, predicted_vendor);
         let win = EncoderError::Windows;
 
         let mut token = 0u32;
@@ -708,7 +738,7 @@ impl HardwareEncoder {
             config.fps,
         )
         .map_err(win)?;
-        let properties = codec_properties(&tuning);
+        let mut properties = codec_properties(&tuning);
         let mut encoding: Option<IMFAttributes> = None;
         // SAFETY: out-pointer valid; values are scalar attributes.
         let encoding = unsafe {
@@ -740,6 +770,21 @@ impl HardwareEncoder {
         let Some(transform) = transform.filter(|_| hardware) else {
             return Err(EncoderError::NoHardwareEncoder);
         };
+        // The properties passed with the input type used the predicted
+        // vendor. If the sink writer instantiated another vendor's MFT,
+        // retune for the real one before writing starts.
+        // SAFETY: valid transform.
+        let actual_vendor = unsafe { transform.GetAttributes() }
+            .ok()
+            .and_then(|attrs| allocated_string(&attrs, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute));
+        if let Some(retuned) = retune(
+            &base,
+            config.profile,
+            predicted_vendor,
+            actual_vendor.as_deref(),
+        ) {
+            properties = codec_properties(&retuned);
+        }
         apply_codec_properties(&transform, &properties);
         // SAFETY: valid transform.
         let name = unsafe { transform.GetAttributes() }
@@ -945,6 +990,28 @@ impl Drop for HardwareEncoder {
 mod tests {
     use super::*;
     use clipper_platform::windows::ComApartment;
+
+    #[test]
+    fn retunes_only_when_the_real_encoder_is_another_vendor() {
+        let base = H264Tuning::new(QualityProfile::Quality, 16, 60);
+        let amd = Some("VEN_1002");
+        let nvidia = Some("VEN_10DE");
+        assert_eq!(retune(&base, QualityProfile::Quality, amd, amd), None);
+        assert_eq!(
+            retune(&base, QualityProfile::Quality, amd, Some("ven_1002")),
+            None
+        );
+        assert_eq!(retune(&base, QualityProfile::Quality, None, None), None);
+        // Predicted AMD, got NVIDIA: back to the plain profile.
+        assert_eq!(
+            retune(&base, QualityProfile::Quality, amd, nvidia),
+            Some(base)
+        );
+        // Predicted nothing, got AMD: AMD tuning.
+        let tuned = retune(&base, QualityProfile::Quality, None, amd).unwrap();
+        assert_eq!((tuned.b_frames, tuned.quality_vs_speed), (0, 50));
+        assert_eq!(tuned.bitrate_bps, 30_000_000);
+    }
 
     #[test]
     fn optional_knobs_are_off_unless_set() {
