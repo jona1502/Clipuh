@@ -389,3 +389,57 @@ fn poc_patch_keeps_every_other_bit_and_survives_emulation_prevention() {
         }
     }
 }
+
+#[test]
+fn type2_streams_never_skip_two_slots_in_a_row() {
+    let config = SkipConfig::new(&sps_nal(77, 2, 0, 0, 120, 68), &hex(AMD_PPS)).unwrap();
+    assert_eq!(config.max_run(), 1);
+    let mut schedule = Schedule::new(120);
+    schedule.commit_real(false);
+    let (mut run, mut longest, mut skips) = (0, 0, 0);
+    for _ in 0..100 {
+        match schedule.plan_repeat(true, config.max_run()) {
+            RepeatPlan::Skip => {
+                schedule.commit_skip();
+                run += 1;
+                skips += 1;
+            }
+            RepeatPlan::Encode { force_key } => {
+                schedule.commit_real(force_key);
+                run = 0;
+            }
+        }
+        longest = longest.max(run);
+    }
+    assert_eq!(longest, 1);
+    assert_eq!(skips, 50);
+}
+
+#[test]
+fn schedule_forces_a_keyframe_only_when_skipped_slots_delayed_it() {
+    // Without skipped slots the encoder's own cadence is mirrored.
+    let mut schedule = Schedule::new(4);
+    for _ in 0..20 {
+        assert!(!schedule.plan_real());
+        schedule.commit_real(false);
+    }
+    // Skipped slots stretch the encoder's GOP: force on the wall-time grid.
+    let mut schedule = Schedule::new(4);
+    schedule.commit_real(false); // IDR at slot 0
+    schedule.commit_skip(); // slot 1
+    schedule.commit_skip(); // slot 2
+    schedule.commit_skip(); // slot 3
+    assert_eq!(
+        schedule.plan_repeat(true, 13),
+        RepeatPlan::Encode { force_key: true }
+    );
+    assert!(schedule.plan_real());
+    schedule.commit_real(true); // IDR at slot 4
+    assert!(!schedule.plan_real());
+    assert_eq!(schedule.plan_repeat(true, 13), RepeatPlan::Skip);
+    // A cannot-skip verdict always encodes.
+    assert_eq!(
+        schedule.plan_repeat(false, 13),
+        RepeatPlan::Encode { force_key: false }
+    );
+}
