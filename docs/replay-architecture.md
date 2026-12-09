@@ -160,6 +160,69 @@ thread removes `Clipper_Replay_*.mp4.partial` files older than 1 h in the clip
 folder (no other file). Spilling runs on the spill thread, export on the
 export thread.
 
+### Games only (pause while no game is in front)
+
+Optional (`replay.games_only`, off by default). While it is on and no game is
+in the foreground, the session does not encode: the GPU Video Encode engine and
+the AAC encoders are idle.
+
+* Detection (`clipper_core::game`, pure; `clipper_platform::windows::foreground`
+  samples the facts, about 4 times per second, a few user32 calls). A game is a
+  visible, not minimized, not cloaked window of another process that is a
+  borderless popup (no title bar or sizing frame) covering its whole monitor
+  (this is what exclusive full screen looks like too), or whatever
+  `SHQueryUserNotificationState` reports as `QUNS_RUNNING_D3D_FULL_SCREEN`.
+  Never a game: the desktop, taskbar, task switcher, start menu and the other
+  shell windows, clipuh itself, and full-screen browsers, video players and
+  slide shows (`QUNS_BUSY` is deliberately not used: F11 in a browser sets it).
+  `replay.game_executables` (hand-edited in `config.toml`) lists programs that
+  always count while their window is in front: the answer for windowed games,
+  the one known gap, and for a browser game.
+* Hysteresis (`ReplayGate`): a game for 750 ms resumes, no game for 10 s
+  pauses. An alt-tab to a chat or browser therefore never pauses; the poll
+  interval is 250 ms, so a game coming back is recording about a second later.
+  A replay started with the setting on waits for its first game.
+* Paused means: nothing is submitted to the encoder (no frames, no repeats, no
+  audio); capture and audio capture stay open (cheap, restarting them is slow)
+  and only throw their data away (WGC is slowed to 2 updates per second, the
+  newest frame is held); the status warning and `ReplayStatus::waiting_for_game`
+  say so. The buffer is kept untouched, so a save while paused works and
+  produces the footage from before the pause. If nothing was recorded yet
+  (paused since the start) the save fails with "Nothing was recorded yet:
+  Instant Replay is waiting for a game."
+* Resume reuses the clock stall mechanism (`skip_stall`): the time that
+  passed is cut out of the audio, video and pacer timelines by one shift, so
+  time stamps continue without a gap, the muxer and exporter see one seamless
+  stream, and no clip can stall or contain a hole. The first frame after resume
+  is a forced IDR (`PacketEncoder::request_keyframe`, ICodecAPI
+  `AVEncVideoForceKeyFrame`, best effort) and the static-scene repeat source is
+  re-staged from the newest captured frame, so the old desktop picture is never
+  repeated into the game footage. A clip across a pause is therefore the last
+  N seconds of footage with a hard cut at the join (no black or frozen filler).
+  A pause at least as long as the replay length starts the buffer over (old
+  footage would be gone from a running buffer anyway), which keeps a game
+  session from yesterday out of today's clip.
+* Audio pauses with the video: audio is rendered up to the video end when the
+  pause begins and discarded afterwards, so audio and video can never drift
+  apart over a pause.
+* Status: tray label and tooltip "Waiting for a game", capture bar label
+  "Waiting for game". The setting and the program list apply live
+  (`RecorderCommand::SetReplayGames`) and are remembered for automatic restarts.
+
+Game notice: with `replay.announce_clipping` (on by default, independent of
+games only) the same sampling announces a game with the silent overlay toast
+"Clipping <name>" (`RecorderEvent::GameDetected`). The name is the window
+title without copyright tails (at most 40 characters), else the executable
+name. `GameAnnouncer` announces once per game session: a game that has been in
+front for 750 ms, and not again until no game was in front for 10 s (the same
+window as the pause) or another game takes over, so alt-tabbing back and
+flickers while a game starts do not repeat it. It uses the existing
+non-activating, topmost toast window (`WS_EX_NOACTIVATE`, shown with
+`SWP_NOACTIVATE`) and never the sound path: the toast plan has no sound
+for it, whatever the sound setting says. Like every toast it is skipped over
+exclusive full screen (where no overlay can be drawn) and honours the master
+notification switch. Without either setting nothing is polled.
+
 ### Event flows
 
 * `StartReplay` ok: `ReplayStarted{encoder}`, then `ReplayStatus` every
