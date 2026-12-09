@@ -43,6 +43,14 @@ process: [docs/versioning.md](docs/versioning.md).
   setup asks to close it and clipuh exits the same way as with "Exit clipuh" in the tray
   menu, so a running recording is finished first. The setup never forces it to quit;
   clipuh versions before this one have to be exited from the tray menu.
+- Instant Replay: repeated video frames (static desktop, or a game rendering below the
+  target fps) no longer run through the GPU video encoder. They are written as tiny
+  skip pictures that show exactly the previous frame, so the video encode engine stays
+  nearly idle on a static screen (AMD 1080p60: 34 % to 2.5 % process utilisation).
+  Frame rate, timestamps, keyframe spacing (2 s) and picture quality are unchanged;
+  saved clips contain one extra picture parameter set. Hardware that cannot do this
+  falls back to the previous behaviour. `CLIPUH_SKIP_REPEATS=0` turns it off. See
+  [docs/performance/replay-skip-repeats.md](docs/performance/replay-skip-repeats.md).
 
 ## [0.2.0-rc.1] - 2026-12-09
 
