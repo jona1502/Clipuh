@@ -4,18 +4,28 @@
 # that runs from another folder.
 #
 #   -Action List   exit 10 when one runs, 0 when none
-#   -Action Close  posts WM_CLOSE to every top-level window (hidden ones too) of
-#                  those processes and waits up to -TimeoutSeconds; exit 0 when none
-#                  is left, 11 when one still runs
+#   -Action Close  asks them to exit and waits; exit 0 when none is left, 11 when one
+#                  still runs. In this order:
+#                  1. The quit request of the single-instance lock: the named event
+#                     Local\clipuh-quit, which a running clipuh (since the version
+#                     that added it) treats exactly like "Exit clipuh" in its tray
+#                     menu, finishing a recording properly. Only used when every
+#                     clipuh.exe of the session lives in <Target>, because the event
+#                     is per session, not per folder. Waits up to -QuitTimeoutSeconds.
+#                  2. For older versions, which have no such event: WM_CLOSE to every
+#                     top-level window (hidden ones too). clipuh exits on that only
+#                     when "minimize to tray" is off; by default the window just
+#                     hides, and the user has to use "Exit clipuh" in the tray menu.
+#                     Waits up to -TimeoutSeconds.
 #
-# Any other exit code means the helper itself failed. WM_CLOSE is the only graceful
-# way to ask clipuh to quit from outside: it exits normally (finishing a recording)
-# when the main window closes, but with "minimize to tray" on (the default) closing
-# the window only hides it, so the user has to use the tray menu "Exit clipuh".
+# Any other exit code means the helper itself failed.
 param(
     [Parameter(Mandatory)][ValidateSet('List', 'Close')][string]$Action,
     [Parameter(Mandatory)][string]$Target,
-    [int]$TimeoutSeconds = 15
+    [int]$TimeoutSeconds = 15,
+    [int]$QuitTimeoutSeconds = 30,
+    # Only tests use another name (the instance name of a debug build is clipuh-debug).
+    [string]$QuitEventName = 'Local\clipuh-quit'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -23,11 +33,25 @@ Set-StrictMode -Version Latest
 $prefix = $Target.TrimEnd('\') + '\'
 $session = (Get-Process -Id $PID).SessionId
 
-function Get-Running {
+function Get-SessionClipuh {
     @(Get-CimInstance Win32_Process -Filter "Name = 'clipuh.exe'" | Where-Object {
-        $_.SessionId -eq $session -and $_.ExecutablePath -and
-            $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        $_.SessionId -eq $session -and $_.ExecutablePath
     })
+}
+
+function Get-Running {
+    @(Get-SessionClipuh | Where-Object {
+        $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    })
+}
+
+function Wait-Gone([int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while (@(Get-Running).Count -gt 0) {
+        if ((Get-Date) -gt $deadline) { return $false }
+        Start-Sleep -Milliseconds 300
+    }
+    $true
 }
 
 if ($Action -eq 'List') {
@@ -40,6 +64,10 @@ Add-Type -Namespace Clipuh -Name Windows -MemberDefinition @'
     [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc, IntPtr lparam);
     [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenEventW(uint access, bool inherit, string name);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] static extern bool SetEvent(IntPtr handle);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
     public static void CloseWindowsOf(uint pid) {
         EnumWindows(delegate (IntPtr hwnd, IntPtr lparam) {
             uint owner;
@@ -48,12 +76,21 @@ Add-Type -Namespace Clipuh -Name Windows -MemberDefinition @'
             return true;
         }, IntPtr.Zero);
     }
+    // False when no instance listens (none runs, or it is too old).
+    public static bool RequestQuit(string name) {
+        IntPtr handle = OpenEventW(0x0002 /* EVENT_MODIFY_STATE */, false, name);
+        if (handle == IntPtr.Zero) return false;
+        try { return SetEvent(handle); } finally { CloseHandle(handle); }
+    }
 '@
 
-foreach ($process in Get-Running) { [Clipuh.Windows]::CloseWindowsOf([uint32]$process.ProcessId) }
-$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-while (@(Get-Running).Count -gt 0) {
-    if ((Get-Date) -gt $deadline) { exit 11 }
-    Start-Sleep -Milliseconds 300
+if (@(Get-Running).Count -eq 0) { exit 0 }
+
+# The event belongs to the session's one clipuh: use it only if that is the one in <Target>.
+if (@(Get-SessionClipuh).Count -eq @(Get-Running).Count -and [Clipuh.Windows]::RequestQuit($QuitEventName)) {
+    if (Wait-Gone $QuitTimeoutSeconds) { exit 0 }
 }
-exit 0
+
+foreach ($process in Get-Running) { [Clipuh.Windows]::CloseWindowsOf([uint32]$process.ProcessId) }
+if (Wait-Gone $TimeoutSeconds) { exit 0 }
+exit 11
