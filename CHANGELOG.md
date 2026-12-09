@@ -18,7 +18,7 @@ process: [docs/versioning.md](docs/versioning.md).
   and can still be saved with the hotkey; a clip then continues where the game left
   off. The capture bar and the tray show "Waiting for game". A game is a borderless
   or full-screen window covering its monitor; browsers and video players are not.
-  Windowed games can be listed by program name in `config.toml`
+  Windowed games can be listed by program name in `settings.toml`
   (`replay.game_executables = ["game.exe"]`).
 - New setting "Show a notice when a game is clipped" (on by default): a silent
   "Clipping <game>" popup once per game session, whether or not the setting above is
