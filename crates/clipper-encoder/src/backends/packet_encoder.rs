@@ -1407,6 +1407,19 @@ impl PacketEncoder {
         self.video.converter.stage(texture, content_size)
     }
 
+    /// Asks the encoder to make the next submitted frame an IDR frame, so a
+    /// new buffer or a footage join after a pause starts on a keyframe.
+    /// Best effort: an encoder without the property keeps its own GOP rhythm.
+    pub fn request_keyframe(&self) {
+        apply_codec_properties(
+            &self.video.transform,
+            &[(
+                CODECAPI_AVEncVideoForceKeyFrame,
+                super::media_foundation::Property::U32(1),
+            )],
+        );
+    }
+
     /// `true` once a frame was staged (submitted or [`Self::stage`]d).
     pub fn has_frame(&self) -> bool {
         self.video.converter.staged.is_some()
