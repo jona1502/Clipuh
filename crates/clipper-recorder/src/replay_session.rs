@@ -380,6 +380,12 @@ impl ReplaySession {
         let Some(shift) = clock_shift(now, end) else {
             return Ok(());
         };
+        self.shift_clock(end, shift)
+    }
+
+    /// Cuts `shift` ticks of real time out of every timeline (see
+    /// [`Self::skip_stall`]); `end` is where the video timeline stands.
+    fn shift_clock(&mut self, end: i64, shift: i64) -> Result<(), Failure> {
         // A frame waiting for its slot was captured before the stall.
         if self.pending.take().is_some() {
             self.counters.dropped += 1;
