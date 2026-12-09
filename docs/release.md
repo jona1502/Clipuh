@@ -41,7 +41,10 @@ at the old file; the setting then shows as off and turning it on again rewrites 
      and packages it with [`scripts/release/package.ps1`](../scripts/release/package.ps1);
    - runs a real update with a test app
      ([`test-update.ps1`](../scripts/release/test-update.ps1)), then builds the installer and
-     the update package ([`package-velopack.ps1`](../scripts/release/package-velopack.ps1));
+     the update package ([`package-velopack.ps1`](../scripts/release/package-velopack.ps1),
+     which wraps Velopack's setup in the Inno Setup wizard, see
+     [Setup wizard](#setup-wizard)) and smoke-tests the installer
+     ([`test-installer.ps1`](../scripts/release/test-installer.ps1));
    - waits for the `release` environment (if it has required reviewers), verifies the
      checksum and creates the GitHub Release with `gh release create --verify-tag`.
 
@@ -66,12 +69,14 @@ prereleases. Leading zeros, build metadata (`+…`) and other suffixes are rejec
 | --- | --- |
 | `clipuh-vX.Y.Z-windows-x64.zip` | `clipuh.exe`, `THIRD_PARTY_NOTICES.md` |
 | `clipuh-vX.Y.Z-windows-x64.zip.sha256` | `<sha256>  clipuh-vX.Y.Z-windows-x64.zip` (`sha256sum -c` format) |
-| `clipuh-setup.exe` | Velopack installer (per user, no admin rights) |
+| `clipuh-setup.exe` | Setup wizard (Inno Setup; per user, no admin rights) that runs Velopack's installer |
 | `clipuh-setup.exe.sha256` | Checksum in the same format |
 | `ClipuhApp-X.Y.Z-full.nupkg` | Package that installed copies download |
 | `releases.win.json` | Update feed: version, size and checksum of the package |
 
 Do not rename, replace or remove the last two on a published release: the updater reads them.
+Velopack's own one-click `Setup.exe` is only embedded in `clipuh-setup.exe`, it is not a release
+asset.
 
 `clipuh.exe` is self-contained: icons, sounds and the window icon are compiled in, and Media
 Foundation, Direct3D 11 and WASAPI are part of Windows. The packaging script checks that the
@@ -81,6 +86,44 @@ carries the version.
 
 The checksums detect corrupted downloads. They are not signatures: builds are **not
 code-signed** yet, which is a separate release task.
+
+## Setup wizard
+
+`clipuh-setup.exe` is a wizard built with [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+from [`clipuh-setup.iss`](../scripts/release/clipuh-setup.iss) by
+[`package-wizard.ps1`](../scripts/release/package-wizard.ps1), which `package-velopack.ps1`
+runs after `vpk pack`. The wizard only asks questions (language: German or English by the
+Windows language; folder; optional desktop shortcut; launch clipuh at the end) and then runs
+Velopack's silent setup (`--silent --installto <folder>`). Velopack still does the real
+install, owns the Start menu shortcut, the "Apps & features" entry, the uninstaller and the
+updates. The wizard is not uninstallable and writes no uninstall entry of its own.
+
+- **ISCC:** the release job uses the Inno Setup preinstalled on `windows-latest`
+  (`package-wizard.ps1` finds `ISCC.exe` through `PATH` or the usual install folders and fails
+  clearly if it is missing). Locally: `winget install JRSoftware.InnoSetup`, then
+  `package-velopack.ps1` as before.
+- **Install folder:** the user picks a *parent* folder (default `%LOCALAPPDATA%`); clipuh is
+  always installed into `<parent>\ClipuhApp`, so the default stays `%LOCALAPPDATA%\ClipuhApp`.
+  Velopack deletes the whole folder when clipuh is uninstalled, which is why the wizard never
+  installs into a folder the user names directly. It refuses (also for
+  `/VERYSILENT /DIR=...`) a parent that is not a full local path, is under Program Files or
+  Windows, is not writable, is itself a clipuh install, or whose `ClipuhApp` folder exists, is
+  not empty and has no `Update.exe`. A reinstall over an existing clipuh install is allowed.
+- **Uninstall:** in the Windows settings (Velopack's entry). It deletes the whole `ClipuhApp`
+  folder; settings, logs and clips are stored elsewhere and are not touched.
+- **Desktop shortcut:** optional (off by default). It points at `ClipuhApp\current\clipuh.exe`
+  like Velopack's Start menu shortcut, and Velopack's uninstaller removes it (checked by
+  `test-installer.ps1`).
+- **License page:** shown only if a `LICENSE` file exists in the repository root when the
+  wizard is built. There is none yet, see [licensing.md](licensing.md).
+- **Silent install:** `clipuh-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /DIR=<parent> /LOG=<file>`
+  (`/TASKS=desktopicon` adds the shortcut). A failed install exits with a non-zero code; the
+  Velopack log is `%TEMP%\clipuh-velopack-setup.log`.
+- **Test:** `pwsh scripts/release/test-installer.ps1 -Setup dist/velopack/clipuh-setup.exe -Version X.Y.Z`
+  installs into a temporary parent, checks the files, the entry and the shortcut, reinstalls,
+  uninstalls, and checks the refusals. The Velopack entry and the Start menu shortcut are
+  per user and shared with a real installation, so it refuses to run while clipuh is
+  installed, unless `-RestoreExistingInstall` is given (then it saves and restores them).
 
 ## Updates
 
@@ -110,8 +153,9 @@ change this; the updater would also have to check the signature.
 **Fixed values:**
 
 - The pack id `ClipuhApp` must never change. It must not be `clipuh` either: Velopack installs
-  to `%LOCALAPPDATA%\<pack id>` and deletes that folder on uninstall, and
-  `%LOCALAPPDATA%\clipuh` holds the logs.
+  to `<chosen folder>\<pack id>` (default `%LOCALAPPDATA%`) and deletes that folder on
+  uninstall, and `%LOCALAPPDATA%\clipuh` holds the logs. The wizard's `AppId` GUID is separate
+  and must stay different from the pack id.
 - The repository in `crates/clipper-update/src/lib.rs` is compiled in. If it moves, installed
   copies depend on GitHub's redirect.
 - The `velopack` crate and `vpk` must have the same version (`package-velopack.ps1` checks
@@ -136,7 +180,7 @@ dotnet tool install --global vpk --version 1.2.161
 pwsh scripts/release/test-update.ps1
 ```
 
-It covers installing with and without a restart afterwards, and a damaged package. It does not cover the installer, the uninstaller, GitHub as the source or clipuh itself.
+It covers installing with and without a restart afterwards, and a damaged package. It does not cover the installer (see [Setup wizard](#setup-wizard)), GitHub as the source or clipuh itself.
 Before the first stable release with updates, publish two prereleases (for example
 `v0.2.0-rc.1` and `v0.2.0-rc.2`) and, on a test machine, install the first, update to the
 second, check the settings, clips and sign-in entry, try an update during a recording, and
