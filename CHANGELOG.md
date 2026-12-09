@@ -32,6 +32,13 @@ process: [docs/versioning.md](docs/versioning.md).
   Other graphics cards are unchanged.
 - The Quality menu and the storage estimates show the bitrate the graphics card's encoder
   is really given, e.g. 30 Mbps instead of 24 Mbps for Quality at 16 Mbps on AMD.
+- Installer: `clipuh-setup.exe` is now a setup wizard (German or English, by the Windows
+  language) instead of a one-click setup. You choose the install folder (clipuh is installed
+  into a `ClipuhApp` folder inside it, by default in `%LOCALAPPDATA%` as before), can add an
+  optional desktop shortcut and can start clipuh when the setup finishes. It still needs no
+  administrator rights, and updates and uninstalling (Windows settings) work as before.
+  Folders under Program Files or Windows, folders you cannot write to, and an existing
+  `ClipuhApp` folder with other files in it are refused.
 
 ## [0.2.0-rc.1] - 2026-12-09
 
