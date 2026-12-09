@@ -100,15 +100,41 @@ updates. The wizard is not uninstallable and writes no uninstall entry of its ow
 
 - **ISCC:** the release job uses the Inno Setup preinstalled on `windows-latest`
   (`package-wizard.ps1` finds `ISCC.exe` through `PATH` or the usual install folders and fails
-  clearly if it is missing). Locally: `winget install JRSoftware.InnoSetup`, then
+  clearly if it is missing; the script itself needs Inno Setup 6.3 or newer and the bundled
+  German language file). Locally: `winget install JRSoftware.InnoSetup`, then
   `package-velopack.ps1` as before.
 - **Install folder:** the user picks a *parent* folder (default `%LOCALAPPDATA%`); clipuh is
   always installed into `<parent>\ClipuhApp`, so the default stays `%LOCALAPPDATA%\ClipuhApp`.
   Velopack deletes the whole folder when clipuh is uninstalled, which is why the wizard never
-  installs into a folder the user names directly. It refuses (also for
-  `/VERYSILENT /DIR=...`) a parent that is not a full local path, is under Program Files or
-  Windows, is not writable, is itself a clipuh install, or whose `ClipuhApp` folder exists, is
-  not empty and has no `Update.exe`. A reinstall over an existing clipuh install is allowed.
+  installs into a folder the user names directly. The wizard refuses (also for
+  `/VERYSILENT /DIR=...`):
+  - a parent that is not on a fixed local drive (network, removable and missing drives; a
+    `subst` drive is not detected);
+  - a parent under Program Files or Windows (checked after expanding 8.3 short names;
+    junctions and symbolic links are not resolved, so a link below an allowed folder can
+    still lead there), or one that is not writable;
+  - a parent that is, or lies inside, a clipuh installation (`Update.exe`, `current\clipuh.exe`
+    and `packages`);
+  - a `ClipuhApp` folder that exists, is not empty (or cannot be read) and is not a clipuh
+    installation;
+  - a second installation: clipuh is already installed for this user in another folder
+    (Velopack's "Apps & features" entry, or `%LOCALAPPDATA%\ClipuhApp`). The "Apps & features"
+    entry and the Start menu shortcut are shared, so a second install would orphan the first.
+    The message names the existing folder: uninstall first, or choose its parent folder to
+    install over it. A stale entry whose folder no longer holds clipuh is ignored.
+
+  A reinstall over an existing clipuh install in the same folder is allowed.
+- **A running clipuh:** it would lock the folder. In the wizard, the Ready page asks "clipuh
+  is running. Close it and continue?" and asks clipuh to close (`WM_CLOSE` to its windows, see
+  [`clipuh-processes.ps1`](../scripts/release/clipuh-processes.ps1); it never kills a
+  process, and only looks at `clipuh.exe` inside the folder being installed into). clipuh
+  quits on that only when "minimize to tray" is off: by default the window just hides, and
+  clipuh has no other outside quit request. The wizard then asks the user to choose "Exit
+  clipuh" in the tray menu (which finishes a running recording properly) and click Retry;
+  Cancel stays on the Ready page. A silent install fails with exit code 7 while clipuh runs,
+  unless `/CLOSEAPPS` is given, which makes the same close request and waits 15 seconds. Inno
+  Setup's own `CloseApplications` (Restart Manager) is switched off: it ends applications
+  through `WM_ENDSESSION` and forced termination, which clipuh does not handle gracefully.
 - **Uninstall:** in the Windows settings (Velopack's entry). It deletes the whole `ClipuhApp`
   folder; settings, logs and clips are stored elsewhere and are not touched.
 - **Desktop shortcut:** optional (off by default). It points at `ClipuhApp\current\clipuh.exe`
@@ -117,13 +143,18 @@ updates. The wizard is not uninstallable and writes no uninstall entry of its ow
 - **License page:** shown only if a `LICENSE` file exists in the repository root when the
   wizard is built. There is none yet, see [licensing.md](licensing.md).
 - **Silent install:** `clipuh-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /DIR=<parent> /LOG=<file>`
-  (`/TASKS=desktopicon` adds the shortcut). A failed install exits with a non-zero code; the
-  Velopack log is `%TEMP%\clipuh-velopack-setup.log`.
-- **Test:** `pwsh scripts/release/test-installer.ps1 -Setup dist/velopack/clipuh-setup.exe -Version X.Y.Z`
-  installs into a temporary parent, checks the files, the entry and the shortcut, reinstalls,
-  uninstalls, and checks the refusals. The Velopack entry and the Start menu shortcut are
-  per user and shared with a real installation, so it refuses to run while clipuh is
-  installed, unless `-RestoreExistingInstall` is given (then it saves and restores them).
+  (`/TASKS=desktopicon` adds the shortcut, `/CLOSEAPPS` see above). Exit code 0 is success,
+  7 means the wizard refused (see the log; messages are in the system language), 3 means
+  Velopack's setup failed (its log is `%TEMP%\clipuh-velopack-setup.log`). The silent install
+  never starts clipuh (Velopack's `--silent` does not launch it either).
+- **Test:** `pwsh scripts/release/test-installer.ps1 -Setup dist/velopack/clipuh-setup.exe -Version X.Y.Z`.
+  Always: the process helper (closing a stand-in for clipuh, not killing one that refuses) and
+  the refusals that touch nothing. On a machine without a clipuh installation (the release
+  runner): installing into a temporary parent, the entry, shortcuts, a second install being
+  refused, the running-clipuh cases, a Velopack failure, reinstall and uninstall. The Velopack
+  entry and the Start menu shortcut are per user and shared with a real installation, so the
+  installing cases are skipped when one exists (also `%LOCALAPPDATA%\ClipuhApp` or a
+  `clipuh` autostart entry); the script never saves or restores anything.
 
 ## Updates
 
