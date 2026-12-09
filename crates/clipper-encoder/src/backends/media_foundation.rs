@@ -139,20 +139,24 @@ pub(crate) fn has_attribute(attributes: &IMFAttributes, key: &GUID) -> bool {
     unsafe { attributes.GetItemType(key) }.is_ok()
 }
 
-/// Friendly names of hardware H.264 encoder MFTs on this system.
-pub fn hardware_h264_encoders(_mf: &MediaFoundation) -> Result<Vec<String>, EncoderError> {
+/// Hardware H.264 encoder MFT activation objects in Media Foundation's sorted
+/// order. With `input` the list is restricted to encoders accepting it.
+fn enumerate_hardware_h264(
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> Result<Vec<IMFActivate>, EncoderError> {
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_H264,
     };
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    // SAFETY: out-pointers reference live locals; `output` outlives the call.
+    // SAFETY: out-pointers reference live locals; `input` and `output`
+    // outlive the call.
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            None,
+            input.map(|info| info as *const _),
             Some(&output),
             &mut activates,
             &mut count,
@@ -166,18 +170,55 @@ pub fn hardware_h264_encoders(_mf: &MediaFoundation) -> Result<Vec<String>, Enco
     // CoTaskMem array; we take ownership of each (releasing them on drop) and
     // free the array itself afterwards.
     let items = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
-    let names = items
-        .iter_mut()
-        .filter_map(Option::take)
+    let taken = items.iter_mut().filter_map(Option::take).collect();
+    // SAFETY: array allocated by CoTaskMemAlloc; all elements were taken.
+    unsafe { CoTaskMemFree(Some(activates as *const _)) };
+    Ok(taken)
+}
+
+/// Friendly names of hardware H.264 encoder MFTs on this system.
+pub fn hardware_h264_encoders(_mf: &MediaFoundation) -> Result<Vec<String>, EncoderError> {
+    Ok(enumerate_hardware_h264(None)?
+        .iter()
         .map(|activate| {
-            let attributes: &IMFAttributes = &activate;
+            let attributes: &IMFAttributes = activate;
             allocated_string(attributes, &MFT_FRIENDLY_NAME_Attribute)
                 .unwrap_or_else(|| "Hardware H.264 encoder".to_owned())
         })
-        .collect();
-    // SAFETY: array allocated by CoTaskMemAlloc; all elements were taken.
-    unsafe { CoTaskMemFree(Some(activates as *const _)) };
-    Ok(names)
+        .collect())
+}
+
+/// `VEN_xxxx` of the hardware H.264 encoder the recorder will use: the first
+/// of the sorted list that takes NV12 input, the list `PacketEncoder` walks
+/// and the one the sink writer enumerates for its converter-plus-encoder
+/// chain. `None` when there is none or it reports no vendor id.
+pub fn hardware_encoder_vendor(_mf: &MediaFoundation) -> Option<String> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let candidates = enumerate_hardware_h264(Some(&input)).ok()?;
+    let attributes: &IMFAttributes = candidates.first()?;
+    allocated_string(attributes, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+}
+
+/// Vendor of this machine's primary hardware H.264 encoder, looked up once
+/// per process (on a short-lived MTA thread, so any caller thread works).
+/// Lets the UI show vendor-tuned bitrates before anything is recording.
+pub fn primary_hardware_vendor() -> Option<&'static str> {
+    static VENDOR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VENDOR
+        .get_or_init(|| {
+            std::thread::spawn(|| {
+                let _com = clipper_platform::windows::ComApartment::init_multithreaded().ok()?;
+                let mf = MediaFoundation::start().ok()?;
+                hardware_encoder_vendor(&mf)
+            })
+            .join()
+            .ok()
+            .flatten()
+        })
+        .as_deref()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
