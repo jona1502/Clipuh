@@ -638,7 +638,8 @@ impl ClipperWindow {
             notification_sound_notice: None,
             updates: Default::default(),
         };
-        this.storage_projection_cache.refresh(&this.config);
+        this.storage_projection_cache
+            .refresh(&this.config, clipper_encoder::primary_hardware_vendor());
         this.refresh_storage(cx);
         this.refresh_recent_clips(window, cx);
         this.send(RecorderCommand::RefreshSources);
@@ -659,7 +660,8 @@ impl ClipperWindow {
 
     /// Saves the config off the UI thread; failures show up in the error banner.
     pub(super) fn persist_config(&mut self, cx: &mut Context<Self>) {
-        self.storage_projection_cache.refresh(&self.config);
+        self.storage_projection_cache
+            .refresh(&self.config, clipper_encoder::primary_hardware_vendor());
         cx.notify();
         let config = self.config.clone();
         let persistence = self.config_persistence.clone();

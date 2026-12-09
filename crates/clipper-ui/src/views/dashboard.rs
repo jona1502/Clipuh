@@ -1,6 +1,7 @@
 use clipper_core::recording::{
     QualityProfile, REPLAY_DURATIONS_SECONDS, RecorderCommand, SourceKind,
 };
+use clipper_encoder::codecs::H264Tuning;
 use clipper_storage::{VIDEO_FPS, VIDEO_RESOLUTIONS, video_mode_supported};
 use gpui::prelude::*;
 use gpui::{Context, Div, Window, div};
@@ -114,7 +115,9 @@ fn fps_options(width: u32, height: u32) -> Vec<DropdownOption> {
         .collect()
 }
 
-fn quality_options(base_mbps: u32) -> Vec<DropdownOption> {
+/// `vendor`: the hardware encoder's `VEN_xxxx`; shows the bitrate that encoder
+/// is really configured with.
+fn quality_options(base_mbps: u32, vendor: Option<&str>) -> Vec<DropdownOption> {
     QualityProfile::ALL
         .into_iter()
         .map(|profile| {
@@ -123,7 +126,10 @@ fn quality_options(base_mbps: u32) -> Vec<DropdownOption> {
             } else {
                 "VBR"
             };
-            let mbps = profile.bitrate_bps(base_mbps) / 1_000_000;
+            let bps = H264Tuning::new(profile, base_mbps, 60)
+                .for_vendor(profile, vendor)
+                .bitrate_bps;
+            let mbps = bps.saturating_add(500_000) / 1_000_000;
             option(
                 profile.label().into(),
                 Some(format!("{mbps} Mbps {mode}")),
@@ -180,7 +186,10 @@ impl ClipperWindow {
         match menu {
             CaptureMenu::Resolution => resolution_options(video.fps),
             CaptureMenu::FrameRate => fps_options(video.width, video.height),
-            CaptureMenu::Quality => quality_options(video.bitrate_mbps),
+            CaptureMenu::Quality => quality_options(
+                video.bitrate_mbps,
+                clipper_encoder::primary_hardware_vendor(),
+            ),
             CaptureMenu::Bitrate => bitrate_options(),
             CaptureMenu::ReplayDuration => replay_duration_options(),
         }
@@ -492,10 +501,25 @@ mod tests {
 
     #[test]
     fn quality_details_show_effective_bitrate() {
-        let details: Vec<_> = quality_options(16)
+        let details: Vec<_> = quality_options(16, None)
             .into_iter()
             .map(|o| o.detail.unwrap().to_string())
             .collect();
         assert_eq!(details, ["16 Mbps CBR", "16 Mbps VBR", "24 Mbps VBR"]);
+    }
+
+    #[test]
+    fn quality_detail_shows_the_amd_tuned_bitrate() {
+        let details = |vendor| -> Vec<String> {
+            quality_options(16, vendor)
+                .into_iter()
+                .map(|o| o.detail.unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            details(Some("VEN_1002")),
+            ["16 Mbps CBR", "16 Mbps VBR", "30 Mbps VBR"]
+        );
+        assert_eq!(details(Some("VEN_10DE")), details(None));
     }
 }

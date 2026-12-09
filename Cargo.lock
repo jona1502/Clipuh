@@ -840,6 +840,7 @@ dependencies = [
  "clipper-core",
  "clipper-diagnostics",
  "clipper-editor",
+ "clipper-encoder",
  "clipper-media",
  "clipper-platform",
  "clipper-recorder",

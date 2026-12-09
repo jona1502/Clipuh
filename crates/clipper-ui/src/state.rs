@@ -57,12 +57,14 @@ pub(crate) struct StorageProjectionCache {
 }
 
 impl StorageProjectionCache {
-    /// Recomputes only when an input to the projection changes.
-    pub(crate) fn refresh(&mut self, config: &AppConfig) -> bool {
+    /// Recomputes only when an input to the projection changes. `vendor` is
+    /// the hardware encoder's `VEN_xxxx` (constant for the process, so not
+    /// part of the key); it decides the bitrate the encoder is given.
+    pub(crate) fn refresh(&mut self, config: &AppConfig, vendor: Option<&str>) -> bool {
         let key = StorageProjectionKey::from(config);
         self.refresh_with_key(key, || {
             config
-                .storage_projection()
+                .storage_projection_for_vendor(vendor)
                 .map_err(|error| error.to_string())
         })
     }
@@ -687,7 +689,7 @@ mod tests {
         let mut cache = StorageProjectionCache::default();
         let mut run = StorageProjectionRun::default();
 
-        assert!(cache.refresh(&config));
+        assert!(cache.refresh(&config, None));
         let original = cache.projection().unwrap();
         assert_eq!(original.sizes[1], 124_320_000);
         let active_snapshot = cache.snapshot().unwrap();
@@ -698,7 +700,7 @@ mod tests {
         });
 
         config.recording.quality = clipper_storage::config::QualityPreset::Quality;
-        assert!(cache.refresh(&config));
+        assert!(cache.refresh(&config, None));
         let quality = cache.projection().unwrap();
         assert_eq!(quality.sizes[1], 184_320_000);
         assert_eq!(
@@ -711,7 +713,7 @@ mod tests {
         );
 
         config.audio.separate_tracks = false;
-        assert!(cache.refresh(&config));
+        assert!(cache.refresh(&config, None));
         let mixed = cache.projection().unwrap();
         assert_eq!(mixed.sizes[1], 181_440_000);
         assert_eq!(
@@ -731,7 +733,7 @@ mod tests {
     fn recording_projection_moves_from_pending_to_active_and_clears() {
         let projection = AppConfig::default().storage_projection().unwrap();
         let mut cache = StorageProjectionCache::default();
-        assert!(cache.refresh(&AppConfig::default()));
+        assert!(cache.refresh(&AppConfig::default(), None));
         let snapshot = cache.snapshot().unwrap();
         let mut run = StorageProjectionRun::default();
 
@@ -763,12 +765,12 @@ mod tests {
     fn active_snapshot_detects_resolution_and_fps_changes_even_when_size_is_unchanged() {
         let mut config = AppConfig::default();
         let mut cache = StorageProjectionCache::default();
-        assert!(cache.refresh(&config));
+        assert!(cache.refresh(&config, None));
         let snapshot = cache.snapshot().unwrap();
         let active_projection = snapshot.projection();
 
         config.video.fps = 120;
-        assert!(cache.refresh(&config));
+        assert!(cache.refresh(&config, None));
         assert_eq!(cache.projection().unwrap(), active_projection);
         assert!(!snapshot.matches_key(cache.key()));
     }
