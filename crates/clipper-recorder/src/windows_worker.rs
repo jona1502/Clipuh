@@ -435,6 +435,8 @@ impl Worker<'_> {
                     replay.set_duration(duration);
                 }
             }
+            // Applied by the replay session in a later change.
+            RecorderCommand::SetReplayGames(_) => {}
             // Gain and noise gate settings are live, and so is everything
             // about the sources of an instant replay (see `SetAudioSources`).
             RecorderCommand::SetAudioGain {
@@ -1225,6 +1227,7 @@ fn update_replay_options(options: &mut ReplayOptions, command: &RecorderCommand)
         RecorderCommand::SetReplayDuration(duration) if valid_replay_duration(*duration) => {
             options.duration = *duration;
         }
+        RecorderCommand::SetReplayGames(games) => options.games.clone_from(games),
         _ => {}
     }
 }
@@ -1340,6 +1343,7 @@ mod tests {
             memory_limit_bytes: 1 << 30,
             cache_directory: None,
             disk_limit_bytes: 0,
+            games: Default::default(),
         }
     }
 
@@ -1399,6 +1403,18 @@ mod tests {
             update_replay_options(&mut options, &RecorderCommand::SetReplayDuration(invalid));
             assert_eq!(options.duration, Duration::from_secs(120));
         }
+
+        // Game detection follows the live change too, list included.
+        let games = clipper_core::recording::GameSettings {
+            games_only: true,
+            announce: false,
+            executables: vec!["game.exe".to_owned()],
+        };
+        update_replay_options(
+            &mut options,
+            &RecorderCommand::SetReplayGames(games.clone()),
+        );
+        assert_eq!(options.games, games);
 
         // A source change replaces the list, keeping everything else.
         let replacement = RecordingAudioOptions {

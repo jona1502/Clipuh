@@ -141,7 +141,9 @@ fn run(endpoint: &RecorderEndpoint) {
         }
         if matches!(
             command,
-            RecorderCommand::SetReplayDuration(_) | RecorderCommand::SetAudioSources(_)
+            RecorderCommand::SetReplayDuration(_)
+                | RecorderCommand::SetReplayGames(_)
+                | RecorderCommand::SetAudioSources(_)
         ) {
             continue;
         }

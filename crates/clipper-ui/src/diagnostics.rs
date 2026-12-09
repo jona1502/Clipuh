@@ -103,6 +103,7 @@ pub(crate) fn log_event(event: &RecorderEvent) {
             log::debug!("capture sources listed: {}", sources.len())
         }
         RecorderEvent::ReplayStatus(status) => log_replay_status(status),
+        RecorderEvent::GameDetected { name } => log::info!("clipping a game: {name}"),
         RecorderEvent::Stopped => log::warn!("recorder stopped"),
         RecorderEvent::AudioLevels(_)
         | RecorderEvent::AudioTestStarted

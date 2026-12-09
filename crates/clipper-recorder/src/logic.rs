@@ -556,6 +556,7 @@ pub fn replay_status(
         exports_in_flight,
         stats,
         warning: buffer.disk_error.clone(),
+        waiting_for_game: false,
     }
 }
 
@@ -923,6 +924,7 @@ mod tests {
             memory_limit_bytes: 64 << 20,
             cache_directory: None,
             disk_limit_bytes: 0,
+            games: Default::default(),
         };
         assert!(validate_replay_options(&options).is_ok());
         options.duration = Duration::ZERO;

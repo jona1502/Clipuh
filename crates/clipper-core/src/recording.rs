@@ -313,6 +313,22 @@ pub struct ReplayOptions {
     pub cache_directory: Option<PathBuf>,
     /// Upper bound for temporary SSD segment bytes.
     pub disk_limit_bytes: u64,
+    /// Game detection settings, applied live by
+    /// [`RecorderCommand::SetReplayGames`].
+    pub games: GameSettings,
+}
+
+/// Game detection of a running replay (see [`crate::game`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GameSettings {
+    /// Only record while a game is in the foreground; otherwise the replay
+    /// waits without encoding.
+    pub games_only: bool,
+    /// Announce the game once per game session with a silent notice.
+    pub announce: bool,
+    /// Programs (`game.exe`) that always count as a game, besides the
+    /// full-screen detection.
+    pub executables: Vec<String>,
 }
 
 /// Where buffered replay footage lives.
@@ -339,6 +355,9 @@ pub struct ReplayStatus {
     pub stats: RecordingStats,
     /// Human readable warning (e.g. SSD tier failed), if any.
     pub warning: Option<String>,
+    /// "Only while a game is in the foreground" is on and none is: nothing is
+    /// being recorded right now, the buffer holds what was there before.
+    pub waiting_for_game: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -364,6 +383,10 @@ pub enum RecorderCommand {
     StopReplay,
     /// Change the replay length live, without restarting capture.
     SetReplayDuration(Duration),
+    /// Change the game detection of a running replay live: "only while a game
+    /// is in the foreground", the game notice and the list of programs.
+    /// Ignored when idle.
+    SetReplayGames(GameSettings),
     /// Change one source's recorded gain live (ramped, no restart). Ignored
     /// when no session records that source.
     SetAudioGain {
@@ -452,6 +475,11 @@ pub enum RecorderEvent {
         encoder: String,
     },
     ReplayStatus(ReplayStatus),
+    /// A game came to the foreground that this replay is recording (once per
+    /// game session, not on every alt-tab back); `name` is for display.
+    GameDetected {
+        name: String,
+    },
     /// The replay buffer stopped; `error` is set when it stopped on a failure
     /// (capture lost, encoder failure...). A lost audio device does not stop
     /// it: that source waits for the device and records silence.
