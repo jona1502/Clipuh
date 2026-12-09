@@ -1316,6 +1316,7 @@ impl PacketEncoder {
                 height: self.size.1,
                 sps,
                 pps,
+                extra_pps: Vec::new(),
             },
             label: "Video".to_owned(),
         }];
@@ -1742,6 +1743,7 @@ mod tests {
             height,
             sps,
             pps,
+            ..
         }) = run.layout.video().map(|t| t.codec.clone())
         else {
             panic!("track 0 must be H.264");

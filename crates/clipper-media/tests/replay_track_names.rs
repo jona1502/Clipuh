@@ -28,6 +28,7 @@ fn layout() -> StreamLayout {
             height: 240,
             sps: vec![0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40],
             pps: vec![0x68, 0xee, 0x3c, 0x80],
+            extra_pps: Vec::new(),
         },
         label: "Video".into(),
     }];

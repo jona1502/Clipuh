@@ -24,6 +24,11 @@ pub enum CodecConfig {
         height: u32,
         sps: Vec<u8>,
         pps: Vec<u8>,
+        /// Further picture parameter sets of the stream (usually none). The
+        /// encoder adds a CAVLC twin of its PPS when it fills repeated slots
+        /// with software-built skip pictures (`clipper-encoder`), which must
+        /// travel in the `avcC` record next to `pps`.
+        extra_pps: Vec<Vec<u8>>,
     },
     /// AAC-LC raw access units (no ADTS headers), one access unit (1024
     /// samples per channel) per packet.

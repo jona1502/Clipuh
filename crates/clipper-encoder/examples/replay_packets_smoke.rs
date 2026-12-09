@@ -11,8 +11,9 @@
 //! the encode throughput can be measured.
 //!
 //! Dump file format (little endian):
-//!   header: magic "CLPK" u32 version=1, u32 width, u32 height,
+//!   header: magic "CLPK" u32 version=2, u32 width, u32 height,
 //!           u32 sps_len, sps, u32 pps_len, pps,
+//!           u8 extra_pps_count, per extra PPS: u32 len, bytes,
 //!           u8 audio_tracks, per audio track: u32 asc_len, asc
 //!   then packets until EOF: u8 track, u8 keyframe, i64 pts, i64 dts,
 //!           i64 duration, u32 len, data
@@ -215,18 +216,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             height,
             sps,
             pps,
+            extra_pps,
         }) = layout.video().map(|t| t.codec.clone())
         else {
             return Err("no video track".into());
         };
         file.write_all(b"CLPK")?;
-        file.write_all(&1u32.to_le_bytes())?;
+        file.write_all(&2u32.to_le_bytes())?;
         file.write_all(&width.to_le_bytes())?;
         file.write_all(&height.to_le_bytes())?;
         file.write_all(&(sps.len() as u32).to_le_bytes())?;
         file.write_all(&sps)?;
         file.write_all(&(pps.len() as u32).to_le_bytes())?;
         file.write_all(&pps)?;
+        file.write_all(&[extra_pps.len() as u8])?;
+        for set in &extra_pps {
+            file.write_all(&(set.len() as u32).to_le_bytes())?;
+            file.write_all(set)?;
+        }
         file.write_all(&[layout.audio_tracks() as u8])?;
         for track in layout.tracks.iter().skip(1) {
             if let CodecConfig::Aac {

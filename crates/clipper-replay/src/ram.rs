@@ -226,6 +226,7 @@ pub(crate) mod testutil {
                         height: 1080,
                         sps: vec![0x67],
                         pps: vec![0x68],
+                        extra_pps: Vec::new(),
                     },
                     label: "Video".into(),
                 },
