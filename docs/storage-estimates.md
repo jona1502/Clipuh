@@ -7,7 +7,12 @@ recorder. It does not measure files, disk space or replay-buffer occupancy.
 
 - Video uses `H264Tuning::new` with the configured quality profile, base bitrate
   and FPS. Performance and Balanced retain the base rate; Quality applies the
-  existing 1.5x target and cap. Resolution and FPS do not multiply a known rate.
+  existing 1.5x target and cap. On an AMD hardware encoder Quality is tuned
+  further by `H264Tuning::for_vendor` (1.25x again, 30 Mbps at the default base
+  rate); the vendor comes from `clipper_encoder::primary_hardware_vendor()` and
+  is passed to `AppConfig::storage_projection_for_vendor`, while
+  `storage_projection()` (no vendor) keeps the plain profile rate. The Quality
+  menu detail uses the same tuning. Resolution and FPS do not multiply a known rate.
   Available mode combinations still follow the recorder's H.264 limits; 4K
   is limited to 60 FPS.
 - Audio uses the shared `AAC_BITRATE_BPS` constant and

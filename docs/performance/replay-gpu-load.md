@@ -172,14 +172,29 @@ benchmarks; the app always goes through the profile.
 
 ## Limitations and follow-ups
 
-1. **Manual recordings** (`HardwareEncoder`, sink writer) still use the old
-   Quality settings: the sink writer picks its MFT internally, so the vendor
-   is only known after the properties are set. Next step: resolve the vendor
-   up front from the sorted hardware encoder list and apply `for_vendor`
-   there too.
-2. **Size estimate**: the storage estimate and the Quality menu's "24 Mbps
-   VBR" detail use the profile bitrate, so on AMD they under-state Quality by
-   up to 25 %. They should take the vendor tuning into account.
+1. ~~**Manual recordings**~~ **Done.** `HardwareEncoder` resolves the vendor
+   up front (`hardware_encoder_vendor`: first hardware H.264 MFT of the sorted
+   NV12-input list, the order `PacketEncoder` walks) and applies
+   `H264Tuning::for_vendor` to the output type and the codec properties. The
+   sink writer chooses its MFT itself, so that is a prediction: after
+   `SetInputMediaType` the real transform is read back through
+   `IMFSinkWriterEx::GetTransformForStream`, its
+   `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute` is compared with the prediction,
+   and if the vendor differs the tuning is recomputed for the real one and
+   re-applied through `ICodecAPI` before `BeginWriting` (only the
+   `MF_MT_AVG_BITRATE` in the output type keeps the predicted value; the
+   `CODECAPI_AVEncCommonMeanBitRate` that follows overrides it). A mismatch
+   needs a second hardware encoder from another vendor and was not exercised
+   (unit-tested logic only).
+   Checked with a 4 s 1080p60 Quality manual recording (debug build, 
+   animated desktop): 240 frames, 60.000 fps, no timestamp irregularities, 
+   slice types I 2 / P 238 / B 0; the old settings on the same setup gave 
+   I 3 / P 80 / B 158.
+2. ~~**Size estimate**~~ **Done.** `AppConfig::storage_projection_for_vendor`
+   and the Quality menu detail (`quality_options`) take the vendor from
+   `clipper_encoder::primary_hardware_vendor()` (cached per process, first
+   encoder of the sorted list). On AMD, Quality at a 16 Mbps base now shows
+   and estimates 30 Mbps VBR (was 24).
 3. NVIDIA/Intel were not measured; their Quality is unchanged on purpose.
 4. Not measured: dark/particle-heavy footage, VMAF, gaming fps and 1 % lows,
    app minimized, high-DPI. Gaming procedure: same game benchmark run 3× each
