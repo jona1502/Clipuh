@@ -8,6 +8,14 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+### Changed
+
+- AMD graphics cards: manual recordings now use the same lighter Quality encoder settings
+  as Instant Replay (no B-frames, 1.25x bitrate), which costs far less GPU encoder time.
+  Other graphics cards are unchanged.
+- The Quality menu and the storage estimates show the bitrate the graphics card's encoder
+  is really given, e.g. 30 Mbps instead of 24 Mbps for Quality at 16 Mbps on AMD.
+
 ## [0.2.0-rc.1] - 2026-12-09
 
 ### Added
