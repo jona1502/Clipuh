@@ -14,6 +14,9 @@
 ;
 ; This file is UTF-8 with a byte order mark: Inno Setup reads it as ANSI without.
 
+#if Ver < EncodeVer(6, 3, 0)
+  #error Inno Setup 6.3 or newer is required (ArchitecturesAllowed=x64compatible)
+#endif
 #ifndef AppVersion
   #error AppVersion is not defined (pass /DAppVersion=X.Y.Z)
 #endif
@@ -76,7 +79,10 @@ english.Installing=Installing clipuh...
 english.ErrNotAbsolute=The folder "%1" is not a full path on a local drive (for example C:\Users\You\Apps).
 english.ErrProtected=Choose a folder that is not under Program Files or Windows: clipuh installs without administrator rights.
 english.ErrNotWritable=You cannot write to the folder "%1". Choose another folder.
-english.ErrIsInstall=The folder "%1" is itself a clipuh installation. Choose the folder that contains it, or another folder.
+english.ErrIsInstall=The folder "%1" is, or lies inside, a clipuh installation. Choose another folder.
+english.ErrNotFixed=The folder "%1" is not on a fixed local drive (network, removable and missing drives are not supported). Choose another folder.
+english.ErrElsewhere=clipuh is already installed in "%1". Uninstall it first (Windows settings, Apps), then run Setup again.
+english.ErrElsewhereFolder=clipuh is already installed in "%1". Uninstall it first (Windows settings, Apps), or choose the folder "%2" to install over it.
 english.ErrOccupied=The folder "%1" already exists and holds other files. They would be deleted when clipuh is uninstalled. Choose another folder.
 english.ErrSetup=The clipuh installation failed (exit code %1).%n%nLog file: %2%n%n%3
 german.DesktopIcon=Desktop-Verknüpfung erstellen
@@ -88,7 +94,10 @@ german.Installing=clipuh wird installiert...
 german.ErrNotAbsolute=Der Ordner "%1" ist kein vollständiger Pfad auf einem lokalen Laufwerk (zum Beispiel C:\Users\Name\Apps).
 german.ErrProtected=Wählen Sie einen Ordner außerhalb von Programme (Program Files) und Windows: clipuh wird ohne Administratorrechte installiert.
 german.ErrNotWritable=In den Ordner "%1" kann nicht geschrieben werden. Wählen Sie einen anderen Ordner.
-german.ErrIsInstall=Der Ordner "%1" ist selbst eine clipuh-Installation. Wählen Sie den Ordner, der ihn enthält, oder einen anderen Ordner.
+german.ErrIsInstall=Der Ordner "%1" ist eine clipuh-Installation oder liegt in einer. Wählen Sie einen anderen Ordner.
+german.ErrNotFixed=Der Ordner "%1" liegt nicht auf einem lokalen, festen Laufwerk (Netzwerk-, Wechsel- und fehlende Laufwerke werden nicht unterstützt). Wählen Sie einen anderen Ordner.
+german.ErrElsewhere=clipuh ist bereits in "%1" installiert. Deinstallieren Sie es zuerst (Windows-Einstellungen, Apps) und starten Sie das Setup dann erneut.
+german.ErrElsewhereFolder=clipuh ist bereits in "%1" installiert. Deinstallieren Sie es zuerst (Windows-Einstellungen, Apps) oder wählen Sie den Ordner "%2", um darüber zu installieren.
 german.ErrOccupied=Der Ordner "%1" existiert bereits und enthält andere Dateien. Sie würden beim Deinstallieren von clipuh gelöscht. Wählen Sie einen anderen Ordner.
 german.ErrSetup=Die Installation von clipuh ist fehlgeschlagen (Exitcode %1).%n%nProtokolldatei: %2%n%n%3
 
@@ -106,21 +115,68 @@ Source: "{#VelopackSetup}"; Flags: dontcopy
 Name: "{autodesktop}\{#DesktopLinkName}"; Filename: "{code:InstallDir}\current\clipuh.exe"; WorkingDir: "{code:InstallDir}\current"; Tasks: desktopicon
 
 [Run]
-Filename: "{code:InstallDir}\current\clipuh.exe"; WorkingDir: "{code:InstallDir}\current"; Description: "{cm:LaunchClipuh}"; Flags: nowait postinstall skipifsilent
+Filename: "{code:InstallDir}\current\clipuh.exe"; WorkingDir: "{code:InstallDir}\current"; Description: "{cm:LaunchClipuh}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 const
   AppFolder = 'ClipuhApp';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipuhApp';
+  DRIVE_FIXED = 3;
 
 var
   DirResultLabel: TNewStaticText;
+  OldDirEditChange: TNotifyEvent;
 
-function ParentDir: String;
+function GetLongPathNameW(ShortPath: String; LongPath: String; Len: Cardinal): Cardinal;
+  external 'GetLongPathNameW@kernel32.dll stdcall';
+function GetDriveTypeW(RootPath: String): Cardinal;
+  external 'GetDriveTypeW@kernel32.dll stdcall';
+
+// Expands 8.3 short names of an existing path. Junctions and symbolic links are
+// not resolved: a link below an allowed folder can still point somewhere else.
+function LongPath(Path: String): String;
+var
+  Buffer: String;
+  Len: Cardinal;
 begin
-  Result := RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue));
+  Result := Path;
+  SetLength(Buffer, 1024);
+  Len := GetLongPathNameW(Path, Buffer, 1024);
+  if (Len > 0) and (Len < 1024) then
+    Result := Copy(Buffer, 1, Len);
 end;
 
-{ The folder that Velopack installs into; also used by [Icons] and [Run]. }
+// Absolute, without trailing backslash, 8.3 names expanded as far as the path exists.
+function NormalizePath(Path: String): String;
+var
+  Base, Rest, Up: String;
+begin
+  Base := RemoveBackslashUnlessRoot(ExpandFileName(Trim(Path)));
+  Rest := '';
+  while (Base <> '') and not DirExists(Base) do
+  begin
+    Up := ExtractFileDir(Base);
+    if (Up = '') or (Up = Base) then
+    begin
+      Result := Base + Rest;
+      Exit;
+    end;
+    Rest := '\' + ExtractFileName(Base) + Rest;
+    Base := Up;
+  end;
+  if Rest = '' then
+    Result := RemoveBackslashUnlessRoot(LongPath(Base))
+  else
+    Result := RemoveBackslash(LongPath(Base)) + Rest;
+end;
+
+// The folder the user chose; the same value everywhere.
+function ParentDir: String;
+begin
+  Result := NormalizePath(WizardDirValue);
+end;
+
+// The folder that Velopack installs into; also used by [Icons] and [Run].
 function InstallDir(Param: String): String;
 begin
   Result := AddBackslash(ParentDir) + AppFolder;
@@ -133,14 +189,16 @@ begin
   Result := (Path = Base) or (Pos(AddBackslash(Base), Path) = 1);
 end;
 
+// An unreadable folder counts as occupied.
 function DirHasEntries(Dir: String): Boolean;
 var
   Found: TFindRec;
 begin
-  Result := False;
+  Result := True;
   if FindFirst(AddBackslash(Dir) + '*', Found) then
   begin
     try
+      Result := False;
       repeat
         if (Found.Name <> '.') and (Found.Name <> '..') then
         begin
@@ -154,7 +212,7 @@ begin
   end;
 end;
 
-{ The closest folder at or above Path that exists, or '' if the drive is missing. }
+// The closest folder at or above Path that exists, or '' if the drive is missing.
 function ExistingAncestor(Path: String): String;
 var
   Up: String;
@@ -182,23 +240,60 @@ begin
     DeleteFile(Probe);
 end;
 
-{ '' when <chosen folder>\ClipuhApp can be installed into, else the reason. }
-function ValidateTarget: String;
+// A Velopack installation of clipuh: the updater, the current app and the packages.
+function IsClipuhInstall(Dir: String): Boolean;
+begin
+  Dir := AddBackslash(Dir);
+  Result := FileExists(Dir + 'Update.exe') and FileExists(Dir + 'current\clipuh.exe') and
+    DirExists(Dir + 'packages');
+end;
+
+// Where clipuh is installed for this user already ('' if nowhere): the folder in
+// Velopack's "Apps & features" entry, or else the default folder. A stale entry
+// whose folder no longer holds an installation is ignored.
+function ExistingInstall: String;
 var
-  Raw, Parent, Target, Ancestor: String;
+  Location: String;
 begin
   Result := '';
-  Raw := Trim(WizardDirValue);
-  if (Length(Raw) < 3) or (Raw[2] <> ':') or (Raw[3] <> '\') then
+  if RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Location) and (Trim(Location) <> '') then
   begin
-    Result := FmtMessage(CustomMessage('ErrNotAbsolute'), [Raw]);
-    Exit;
+    Location := NormalizePath(Location);
+    if FileExists(AddBackslash(Location) + 'Update.exe') then
+      Result := Location;
   end;
+  if Result = '' then
+  begin
+    Location := NormalizePath(ExpandConstant('{localappdata}\' + AppFolder));
+    if IsClipuhInstall(Location) then
+      Result := Location;
+  end;
+end;
+
+// '' when <chosen folder>\ClipuhApp can be installed into, else the reason.
+function ValidateTarget: String;
+var
+  Parent, Target, Ancestor, Up, Existing: String;
+begin
+  Result := '';
   Parent := ParentDir;
   Target := InstallDir('');
+  if (Length(Parent) < 3) or (Parent[2] <> ':') or (Parent[3] <> '\') then
+  begin
+    Result := FmtMessage(CustomMessage('ErrNotAbsolute'), [Trim(WizardDirValue)]);
+    Exit;
+  end;
+  // Not a mapped network drive, a removable drive or a missing drive.
+  if GetDriveTypeW(Copy(Parent, 1, 3)) <> DRIVE_FIXED then
+  begin
+    Result := FmtMessage(CustomMessage('ErrNotFixed'), [Parent]);
+    Exit;
+  end;
 
-  if IsUnder(Parent, ExpandConstant('{commonpf32}')) or IsUnder(Parent, ExpandConstant('{commonpf64}')) or
-     IsUnder(Parent, ExpandConstant('{win}')) or IsUnder(Parent, ExpandConstant('{sys}')) then
+  if IsUnder(Parent, NormalizePath(ExpandConstant('{commonpf32}'))) or
+     IsUnder(Parent, NormalizePath(ExpandConstant('{commonpf64}'))) or
+     IsUnder(Parent, NormalizePath(ExpandConstant('{win}'))) or
+     IsUnder(Parent, NormalizePath(ExpandConstant('{sys}'))) then
   begin
     Result := CustomMessage('ErrProtected');
     Exit;
@@ -211,19 +306,47 @@ begin
     Exit;
   end;
 
-  { The chosen folder is itself a clipuh installation: installing into it would
-    nest one install inside the other, and uninstalling the outer one deletes both. }
-  if FileExists(AddBackslash(Parent) + 'Update.exe') and DirExists(AddBackslash(Parent) + 'current') then
+  // The chosen folder is, or lies inside, a clipuh installation: installing into
+  // it would nest one install inside the other, and uninstalling the outer one
+  // deletes both.
+  Up := Parent;
+  while Up <> '' do
   begin
-    Result := FmtMessage(CustomMessage('ErrIsInstall'), [Parent]);
+    if IsClipuhInstall(Up) then
+    begin
+      Result := FmtMessage(CustomMessage('ErrIsInstall'), [Up]);
+      Exit;
+    end;
+    if ExtractFileDir(Up) = Up then
+      Break;
+    Up := ExtractFileDir(Up);
+  end;
+
+  Existing := ExistingInstall;
+  if (Existing <> '') and IsUnder(Parent, Existing) then
+  begin
+    Result := FmtMessage(CustomMessage('ErrIsInstall'), [Existing]);
     Exit;
   end;
 
-  { Velopack replaces and, on uninstall, deletes the whole folder. An existing
-    clipuh install is fine (reinstall); anything else is somebody's data. }
+  // Velopack replaces and, on uninstall, deletes the whole folder. An existing
+  // clipuh install is fine (reinstall); anything else is somebody's data.
   if FileExists(Target) or (DirExists(Target) and DirHasEntries(Target) and
-     not FileExists(AddBackslash(Target) + 'Update.exe')) then
+     not IsClipuhInstall(Target) and not SameText(Target, Existing)) then
+  begin
     Result := FmtMessage(CustomMessage('ErrOccupied'), [Target]);
+    Exit;
+  end;
+
+  // One installation per user: Velopack's "Apps & features" entry and the Start
+  // menu shortcut are shared, a second install would orphan the first.
+  if (Existing <> '') and not SameText(Existing, Target) then
+  begin
+    if SameText(ExtractFileName(Existing), AppFolder) then
+      Result := FmtMessage(CustomMessage('ErrElsewhereFolder'), [Existing, ExtractFileDir(Existing)])
+    else
+      Result := FmtMessage(CustomMessage('ErrElsewhere'), [Existing]);
+  end;
 end;
 
 procedure UpdateDirResult;
@@ -233,6 +356,8 @@ end;
 
 procedure DirEditChange(Sender: TObject);
 begin
+  if OldDirEditChange <> nil then
+    OldDirEditChange(Sender);
   UpdateDirResult;
 end;
 
@@ -251,6 +376,7 @@ begin
   DirResultLabel.Height := ScaleY(40);
   DirResultLabel.Font.Style := [fsBold];
 
+  OldDirEditChange := WizardForm.DirEdit.OnChange;
   WizardForm.DirEdit.OnChange := @DirEditChange;
   UpdateDirResult;
 end;
@@ -266,6 +392,9 @@ var
   Reason: String;
 begin
   Result := True;
+  // Silent installs are checked in PrepareToInstall; a message box would hang them.
+  if WizardSilent then
+    Exit;
   if CurPageID = wpSelectDir then
   begin
     Reason := ValidateTarget;
@@ -285,7 +414,7 @@ begin
     Result := Result + NewLine + NewLine + MemoTasksInfo;
 end;
 
-{ Also runs for /VERYSILENT /DIR=..., which skips the folder page. }
+// Also runs for /VERYSILENT /DIR=..., which skips the pages above.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := ValidateTarget;
@@ -308,7 +437,7 @@ var
   ExitCode: Integer;
 begin
   Target := InstallDir('');
-  { Not in the Setup temp folder: it is deleted when Setup exits, and the user needs the log. }
+  // Not in the Setup temp folder: it is deleted when Setup exits, and the user needs the log.
   LogFile := ExpandConstant('{%TEMP}\clipuh-velopack-setup.log');
   DeleteFile(LogFile);
   WizardForm.StatusLabel.Caption := CustomMessage('Installing');
@@ -317,6 +446,7 @@ begin
 
   ExtractTemporaryFile('{#VelopackSetupName}');
   Setup := ExpandConstant('{tmp}\{#VelopackSetupName}');
+  // --silent also keeps Velopack from starting clipuh; the Finish page does that.
   Log('Running ' + Setup + ' --silent --installto ' + Target);
   if not Exec(Setup, '--silent --installto "' + Target + '" --log "' + LogFile + '"', '',
               SW_HIDE, ewWaitUntilTerminated, ExitCode) then
