@@ -9,6 +9,7 @@ publish.workspace = true
 async-channel.workspace = true
 clipper-editor = { path = "../clipper-editor" }
 clipper-core.workspace = true
+clipper-encoder.workspace = true
 clipper-media.workspace = true
 image = { workspace = true, features = ["png"] }
 clipper-audio.workspace = true
