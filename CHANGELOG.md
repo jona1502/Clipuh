@@ -37,8 +37,11 @@ process: [docs/versioning.md](docs/versioning.md).
   into a `ClipuhApp` folder inside it, by default in `%LOCALAPPDATA%` as before), can add an
   optional desktop shortcut and can start clipuh when the setup finishes. It still needs no
   administrator rights, and updates and uninstalling (Windows settings) work as before.
-  Folders under Program Files or Windows, folders you cannot write to, and an existing
-  `ClipuhApp` folder with other files in it are refused.
+  Folders under Program Files or Windows, network and removable drives, folders you cannot
+  write to, an existing `ClipuhApp` folder with other files in it, and a second install in
+  another folder while clipuh is already installed are refused. If clipuh is running, the
+  setup asks to close it (it never forces it to quit; with the tray icon on, use "Exit
+  clipuh" in the tray menu).
 
 ## [0.2.0-rc.1] - 2026-12-09
 
