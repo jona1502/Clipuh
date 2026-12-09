@@ -207,7 +207,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (activations_tx, activations) = async_channel::bounded::<()>(1);
     // The setup wizard asks a running clipuh to exit this way before it replaces
     // the files. It takes the same path as "Exit clipuh" in the tray menu.
-    let (quit_requests_tx, _quit_requests) = async_channel::bounded::<()>(1);
+    let (quit_requests_tx, quit_requests) = async_channel::bounded::<()>(1);
     let activation_listener = instance_lock.as_ref().and_then(|lock| {
         match lock.listen(activations_tx, quit_requests_tx) {
             Ok(listener) => Some(listener),
@@ -226,6 +226,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Application::new().run(move |cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        // Same as TrayCommand::Exit: the recorder, hotkey and tray shut down in
+        // order once the app loop ends (see below).
+        cx.spawn(async move |cx| {
+            if quit_requests.recv().await.is_ok() {
+                log::info!("quit requested by another process");
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         clipper_ui::bind_keys(cx);
         // Every window reads the theme global from its first frame on.
         clipper_ui::apply_theme(&config.appearance, cx);
