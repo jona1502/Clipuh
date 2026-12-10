@@ -673,6 +673,20 @@ fn simulate(
     is_static: impl Fn(u32) -> bool,
     latency: usize,
 ) -> (Vec<i64>, u64) {
+    simulate_with_requests(config, gop, slots, is_static, latency, &[])
+}
+
+/// [`simulate`] with a keyframe request (a resume after a pause) just before
+/// each slot in `requests`. The pause itself leaves no trace: the session
+/// clock is shifted so the slots on both sides of it are consecutive.
+fn simulate_with_requests(
+    config: &SkipConfig,
+    gop: u32,
+    slots: u32,
+    is_static: impl Fn(u32) -> bool,
+    latency: usize,
+    requests: &[u32],
+) -> (Vec<i64>, u64) {
     let mut schedule = Schedule::new(gop);
     let mut model = Model {
         config: config.clone(),
@@ -692,6 +706,9 @@ fn simulate(
             model.seq.submit_real(pts);
             queue.push_back((pts, force, id));
         };
+        if requests.contains(&slot) {
+            schedule.request_key();
+        }
         if slot == 0 || !is_static(slot) {
             next_id += 1;
             current = next_id;
@@ -744,6 +761,73 @@ fn static_scene_is_skipped_with_valid_numbering_and_a_wall_time_gop() {
         // 13 of every 14 slots, minus the keyframes.
         assert!(skipped > 1000, "latency {latency}: skipped {skipped}");
     }
+}
+
+#[test]
+fn a_requested_keyframe_restarts_the_skip_state_and_the_gop_grid() {
+    let config = amd();
+    // 500 lands inside a skip run, 777 on another one, 1000 on a moving
+    // frame; skip slots are still waiting for pictures in flight.
+    for latency in [0, 1, 3] {
+        let (idrs, skipped) = simulate_with_requests(
+            &config,
+            120,
+            1300,
+            |slot| slot > 3 && slot != 1000,
+            latency,
+            &[500, 777, 1000],
+        );
+        assert_eq!(
+            idrs,
+            [
+                0, 120, 240, 360, 480, // grid from the first picture
+                500, 620, 740, // restarted by the request
+                777, 897, // and again
+                1000, 1120, 1240, // the moving frame requested at 1000
+            ]
+            .to_vec(),
+            "latency {latency}"
+        );
+        assert!(skipped > 900, "latency {latency}: skipped {skipped}");
+    }
+}
+
+#[test]
+fn nothing_is_skipped_between_a_request_and_its_keyframe() {
+    let mut schedule = Schedule::new(120);
+    schedule.commit_real(false);
+    for _ in 0..5 {
+        assert_eq!(schedule.plan_repeat(true, 13), RepeatPlan::Skip);
+        schedule.commit_skip();
+    }
+    schedule.request_key();
+    // A repeat is encoded as the IDR itself, so is a real frame; a frame the
+    // encoder did not take (dropped) leaves the request standing.
+    assert_eq!(
+        schedule.plan_repeat(true, 13),
+        RepeatPlan::Encode { force_key: true }
+    );
+    assert!(schedule.plan_real());
+    assert!(schedule.plan_real());
+    schedule.commit_real(true);
+    assert!(!schedule.plan_real());
+    // The run counts from zero again and the keyframe cadence from the
+    // forced picture: the next one is due 120 slots after it.
+    for _ in 0..13 {
+        assert_eq!(schedule.plan_repeat(true, 13), RepeatPlan::Skip);
+        schedule.commit_skip();
+    }
+    assert_eq!(
+        schedule.plan_repeat(true, 13),
+        RepeatPlan::Encode { force_key: false }
+    );
+    schedule.commit_real(false);
+    for _ in 0..104 {
+        schedule.commit_skip();
+    }
+    assert!(!schedule.plan_real(), "slot 119 after the IDR");
+    schedule.commit_skip();
+    assert!(schedule.plan_real(), "slot 120 after the IDR");
 }
 
 #[test]
