@@ -1160,6 +1160,9 @@ pub struct PacketEncoder {
     scratch: Vec<EncodedPacket>,
     submitted: u64,
     skip_wanted: bool,
+    /// Which real pictures are forced to be IDR (the 2 s grid and
+    /// [`Self::request_keyframe`]); present even when nothing is skipped.
+    schedule: Schedule,
     skip: Option<SkipRuntime>,
     skip_note: Option<&'static str>,
     encoded_repeats: u64,
@@ -1182,7 +1185,6 @@ fn skip_repeats_wanted() -> bool {
 /// State of the software skip pictures (see [`crate::codecs::skip`]).
 struct SkipRuntime {
     seq: SkipSequencer,
-    schedule: Schedule,
     max_run: u32,
 }
 
@@ -1285,6 +1287,7 @@ impl PacketEncoder {
         for _ in labels {
             audio.push(AudioStage::new()?);
         }
+        let gop_frames = video.gop_frames;
         let mut encoder = Self {
             video,
             audio,
@@ -1297,6 +1300,7 @@ impl PacketEncoder {
             scratch: Vec::new(),
             submitted: 0,
             skip_wanted: skip_repeats_wanted(),
+            schedule: Schedule::new(gop_frames),
             skip: None,
             skip_note: None,
             encoded_repeats: 0,
@@ -1411,7 +1415,6 @@ impl PacketEncoder {
                 let extra = config.extra_pps().map(<[u8]>::to_vec).into_iter().collect();
                 self.skip = Some(SkipRuntime {
                     max_run: config.max_run(),
-                    schedule: Schedule::new(self.video.gop_frames),
                     seq: SkipSequencer::new(config),
                 });
                 extra
@@ -1552,20 +1555,15 @@ impl PacketEncoder {
         sample_time: i64,
         duration: i64,
     ) -> Result<SubmitOutcome, EncoderError> {
-        let force_key = self
-            .skip
-            .as_ref()
-            .is_some_and(|skip| skip.schedule.plan_real());
+        let force_key = self.schedule.plan_real();
         let outcome = self.queue(
             Some((texture, content_size)),
             sample_time,
             duration,
             force_key,
         )?;
-        if outcome == SubmitOutcome::Submitted
-            && let Some(skip) = &mut self.skip
-        {
-            skip.schedule.commit_real(force_key);
+        if outcome == SubmitOutcome::Submitted {
+            self.schedule.commit_real(force_key);
         }
         Ok(outcome)
     }
@@ -1588,30 +1586,27 @@ impl PacketEncoder {
         if !self.has_frame() {
             return Err(EncoderError::UnsupportedFormat("no frame to repeat".into()));
         }
-        let plan = self
+        let (can_skip, max_run) = self
             .skip
             .as_ref()
-            .map(|skip| skip.schedule.plan_repeat(skip.seq.ready(), skip.max_run));
-        let force_key = match plan {
-            Some(RepeatPlan::Skip) => {
+            .map_or((false, 0), |skip| (skip.seq.ready(), skip.max_run));
+        let force_key = match self.schedule.plan_repeat(can_skip, max_run) {
+            RepeatPlan::Skip => {
                 // Keep the encoder's events flowing, then queue the slot.
                 self.video.pump(&mut self.raw)?;
+                self.schedule.commit_skip();
                 if let Some(skip) = &mut self.skip {
-                    skip.schedule.commit_skip();
                     skip.seq.submit_skip(sample_time, duration);
                 }
                 self.absorb();
                 return Ok(SubmitOutcome::Submitted);
             }
-            Some(RepeatPlan::Encode { force_key }) => force_key,
-            None => false,
+            RepeatPlan::Encode { force_key } => force_key,
         };
         let outcome = self.queue(None, sample_time, duration, force_key)?;
         if outcome == SubmitOutcome::Submitted {
             self.encoded_repeats += 1;
-            if let Some(skip) = &mut self.skip {
-                skip.schedule.commit_real(force_key);
-            }
+            self.schedule.commit_real(force_key);
         }
         Ok(outcome)
     }
@@ -1626,17 +1621,14 @@ impl PacketEncoder {
         self.video.converter.stage(texture, content_size)
     }
 
-    /// Asks the encoder to make the next submitted frame an IDR frame, so a
-    /// new buffer or a footage join after a pause starts on a keyframe.
-    /// Best effort: an encoder without the property keeps its own GOP rhythm.
-    pub fn request_keyframe(&self) {
-        apply_codec_properties(
-            &self.video.transform,
-            &[(
-                CODECAPI_AVEncVideoForceKeyFrame,
-                super::media_foundation::Property::U32(1),
-            )],
-        );
+    /// Makes the next picture the encoder produces (a real frame or the
+    /// hardware encode of a repeat) an IDR frame, so a new buffer or a
+    /// footage join after a pause starts on a keyframe. Nothing is skipped
+    /// before it, and the 2 s keyframe cadence counts from it. It goes through
+    /// the same schedule as the keyframes that keep the wall-time grid; best
+    /// effort: an encoder without the property keeps its own GOP rhythm.
+    pub fn request_keyframe(&mut self) {
+        self.schedule.request_key();
     }
 
     /// `true` once a frame was staged (submitted or [`Self::stage`]d).
@@ -2301,5 +2293,75 @@ mod tests {
                 stats.skipped
             );
         }
+    }
+
+    /// A keyframe requested while the scene is static (a resume after a
+    /// pause) is the very next picture, never a skip picture, and the 2 s
+    /// cadence counts from it.
+    #[test]
+    fn requested_keyframe_is_the_next_picture_and_restarts_the_cadence() {
+        let Some(env) = env() else { return };
+        let (w, h, fps) = (1280u32, 720u32, 60u32);
+        let config = EncoderConfig {
+            input_width: w,
+            input_height: h,
+            output_width: w,
+            output_height: h,
+            fps,
+            bitrate_mbps: 8,
+            profile: QualityProfile::Balanced,
+        };
+        let Ok(mut encoder) = PacketEncoder::create(&env.mf, &env.d3d, &config, 0) else {
+            return;
+        };
+        if !encoder.video.force_key {
+            return;
+        }
+        encoder.set_skip_repeats(true);
+        let (texture, view) = source(&env.d3d, w, h);
+        let frame = TICKS_PER_SECOND / i64::from(fps);
+        let mut packets = Vec::new();
+        // 1 s moving, then static; keyframe requests at slots 200 and 333.
+        let requests = [200usize, 333];
+        let slots = 560usize;
+        for slot in 0..slots {
+            let time = slot as i64 * frame;
+            if requests.contains(&slot) {
+                encoder.request_keyframe();
+            }
+            loop {
+                let outcome = if slot < 60 {
+                    draw(&env.d3d, &view, slot as u32, w, h);
+                    encoder.submit(&texture, (w, h), time, frame)
+                } else {
+                    encoder.submit_repeat(time, frame)
+                };
+                if outcome.expect("submit") == SubmitOutcome::Submitted {
+                    break;
+                }
+                encoder.poll(&mut packets).expect("poll");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            encoder.poll(&mut packets).expect("poll");
+        }
+        let stats = encoder.skip_stats();
+        encoder.finish(&mut packets).expect("finish");
+        let video: Vec<&EncodedPacket> = packets.iter().filter(|p| p.track == 0).collect();
+        assert_eq!(video.len(), slots, "one packet per slot");
+        for pair in video.windows(2) {
+            assert!(pair[1].dts > pair[0].dts, "dts must increase");
+        }
+        let keys: Vec<usize> = video
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.keyframe)
+            .map(|(slot, _)| slot)
+            .collect();
+        println!("skip stats {stats:?}, keyframes {keys:?}");
+        for request in requests {
+            assert!(keys.contains(&request), "no keyframe at slot {request}");
+        }
+        // The 2 s grid from the first picture, restarted by each request.
+        assert_eq!(keys, [0, 120, 200, 320, 333, 453]);
     }
 }

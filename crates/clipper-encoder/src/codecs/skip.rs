@@ -642,12 +642,18 @@ pub enum RepeatPlan {
 /// worth of slots has passed since the last IDR; whatever the encoder does by
 /// itself is mirrored (an IDR every `gop` real frames), so a stream without
 /// skipped slots is never forced.
+///
+/// It is also the only place a keyframe is requested ([`Self::request_key`]):
+/// the next real picture is an IDR whatever the grid says, nothing is skipped
+/// before it, and the GOP cadence counts from it.
 #[derive(Clone, Debug)]
 pub struct Schedule {
     gop: u32,
     slots: u32,
     reals: u32,
     run: u32,
+    /// An IDR was requested; the next real picture must be one.
+    requested: bool,
 }
 
 impl Schedule {
@@ -659,12 +665,20 @@ impl Schedule {
             slots: 0,
             reals: gop,
             run: 0,
+            requested: false,
         }
+    }
+
+    /// The next real picture must be an IDR (a new buffer or a footage join
+    /// after a pause starts there). Until it was committed no slot is skipped:
+    /// a skip picture would repeat a picture from before the request.
+    pub fn request_key(&mut self) {
+        self.requested = true;
     }
 
     /// Whether the next real picture must be forced to be an IDR.
     pub fn plan_real(&self) -> bool {
-        self.reals < self.gop && self.slots >= self.gop
+        self.requested || (self.reals < self.gop && self.slots >= self.gop)
     }
 
     /// A real picture with the outcome of `plan_real` was handed to the
@@ -673,6 +687,9 @@ impl Schedule {
         if forced || self.reals >= self.gop {
             self.slots = 0;
             self.reals = 0;
+        }
+        if forced {
+            self.requested = false;
         }
         self.slots += 1;
         self.reals += 1;
@@ -683,7 +700,7 @@ impl Schedule {
     /// verdict on everything else (stream supported, enough real pictures
     /// seen). Pure: commit the outcome with `commit_real` or `commit_skip`.
     pub fn plan_repeat(&self, can_skip: bool, max_run: u32) -> RepeatPlan {
-        if can_skip && self.slots < self.gop && self.run < max_run {
+        if can_skip && !self.requested && self.slots < self.gop && self.run < max_run {
             RepeatPlan::Skip
         } else {
             RepeatPlan::Encode {
