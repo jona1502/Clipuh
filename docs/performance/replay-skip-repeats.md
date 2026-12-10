@@ -71,6 +71,11 @@ constant frame rate with 0 irregular intervals.
   `CODECAPI_AVEncVideoForceKeyFrame` set just before `ProcessInput` of that
   frame. Keyframes stay exactly 2.000 s apart (measured, see below). A stream
   without skipped slots is never forced.
+  `PacketEncoder::request_keyframe` (the first frame after a pause) goes through
+  the same `Schedule`: the next real or repeated slot is an IDR, nothing is
+  skipped before it (a skip picture would repeat a picture from before the
+  pause), the sequencer drops its POC shift at that IDR, and the 2 s cadence
+  counts from it.
 - **Async ordering.** The sequencer tracks the pts of real pictures still in
   the MFT (including frames waiting for an input credit) and releases a skip
   picture only when all earlier ones are out, so `frame_num` and the POC are

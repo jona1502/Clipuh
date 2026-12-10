@@ -199,8 +199,10 @@ the AAC encoders are idle.
   passed is cut out of the audio, video and pacer timelines by one shift, so
   time stamps continue without a gap, the muxer and exporter see one seamless
   stream, and no clip can stall or contain a hole. The first frame after resume
-  is a forced IDR (`PacketEncoder::request_keyframe`, ICodecAPI
-  `AVEncVideoForceKeyFrame`, best effort) and the static-scene repeat source is
+  is a forced IDR (`PacketEncoder::request_keyframe`: the keyframe schedule of
+  the skip pictures forces it, ICodecAPI `AVEncVideoForceKeyFrame`, best effort;
+  no skip picture is placed before it and the 2 s keyframe cadence counts from
+  it) and the static-scene repeat source is
   re-staged from the newest captured frame, so the old desktop picture is never
   repeated into the game footage. A clip across a pause is therefore the last
   N seconds of footage with a hard cut at the join (no black or frozen filler).
