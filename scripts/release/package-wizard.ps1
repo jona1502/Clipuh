@@ -24,17 +24,22 @@ if ([IO.Path]::GetFileName($Output) -ne 'clipuh-setup.exe') {
 }
 
 if (-not $Iscc) {
+    # Prefer a real Inno Setup folder: the ISCC.exe found on PATH can be a shim (Chocolatey
+    # puts one in C:\ProgramData\Chocolatey\bin on GitHub runners) without the Languages
+    # folder next to it.
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+    )
     $command = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($command) {
-        $Iscc = $command.Source
-    } else {
-        $candidates = @(
-            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
-        )
-        $Iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-    }
+    if ($command) { $candidates += $command.Source }
+    $Iscc = $candidates |
+        Where-Object {
+            $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $_) 'Languages\German.isl') -PathType Leaf)
+        } |
+        Select-Object -First 1
 }
 if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
     throw 'Inno Setup 6 (ISCC.exe) not found. Install it (winget install JRSoftware.InnoSetup), put ISCC.exe on PATH or pass -Iscc.'
