@@ -6,12 +6,7 @@ use std::path::Path;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::PCWSTR;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VolumeSpace {
-    pub total_bytes: u64,
-    /// Free bytes available to the calling user (respects quotas).
-    pub free_bytes: u64,
-}
+pub use crate::disk_space::VolumeSpace;
 
 /// Space on the volume holding `path`. Walks up to the nearest existing
 /// ancestor (the recordings folder may not exist yet).

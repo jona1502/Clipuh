@@ -53,6 +53,12 @@ fn registry_dword(value: PCWSTR) -> Option<u32> {
     status.is_ok().then_some(data)
 }
 
+/// The operating system release for diagnostic exports (shared name of every
+/// platform; see [`windows_version`]).
+pub fn os_version() -> Option<String> {
+    windows_version()
+}
+
 /// E.g. `Windows 11 Pro 24H2 (build 26100.2605)`. `ProductName` still says
 /// "Windows 10" on Windows 11, so the build number decides the major version.
 pub fn windows_version() -> Option<String> {
