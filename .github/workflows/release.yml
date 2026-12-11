@@ -13,6 +13,7 @@ on:
       - .github/workflows/release.yml
       - .github/workflows/ci.yml
       - scripts/release/**
+      - packaging/linux/**
       - crates/clipper-app/Cargo.toml
       - crates/clipper-app/build.rs
       - crates/clipper-update/**
@@ -151,9 +152,56 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Linux has no installer and no auto-update (Velopack is Windows-only): the
+  # release carries a tar.gz with an install script. GStreamer plugins, PipeWire
+  # and the portal come from the host (see packaging/linux/README-LINUX.md).
+  build-linux:
+    name: Build Linux x86_64
+    needs: [verify, checks]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (needs.checks.result == 'success' ||
+       (github.event_name == 'pull_request' && needs.checks.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/install-linux-deps.sh
+      # Toolchain and components come from rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build clipuh
+        run: cargo build --release --locked -p clipper-app --bin clipuh
+      - name: Package
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: scripts/release/package-linux.sh "$VERSION" dist
+      - name: Test the installer script
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          tmp="$(mktemp -d)"
+          tar -xzf "dist/clipuh-v${VERSION}-linux-x86_64.tar.gz" -C "$tmp"
+          HOME="$tmp/home" "$tmp/clipuh-v${VERSION}-linux-x86_64/install.sh"
+          test -x "$tmp/home/.local/bin/clipuh"
+          test -f "$tmp/home/.local/share/applications/clipuh.desktop"
+          test -f "$tmp/home/.local/share/icons/hicolor/256x256/apps/clipuh.png"
+          HOME="$tmp/home" "$tmp/clipuh-v${VERSION}-linux-x86_64/install.sh" --uninstall
+          test ! -e "$tmp/home/.local/bin/clipuh"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clipuh-linux-x86_64
+          path: dist/clipuh-v*-linux-x86_64.tar.gz*
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish GitHub Release
-    needs: [verify, checks, build]
+    needs: [verify, checks, build, build-linux]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     # Add required reviewers to this environment to approve each release.
@@ -165,6 +213,11 @@ jobs:
         with:
           name: clipuh-windows-x64
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clipuh-linux-x86_64
+          path: dist-linux
 
       - name: Verify artifacts
         working-directory: dist
@@ -189,6 +242,20 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Linux artifacts
+        working-directory: dist-linux
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          tgz="clipuh-${TAG}-linux-x86_64.tar.gz"
+          expected="$(printf '%s\n' "$tgz" "$tgz.sha256" | sort)"
+          actual="$(find . -mindepth 1 -printf '%P\n' | sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::unexpected Linux release files: $actual"
+            exit 1
+          fi
+          sha256sum -c "$tgz.sha256"
+
       - name: Refuse to replace an existing release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -208,7 +275,9 @@ jobs:
         run: |
           zip="clipuh-${TAG}-windows-x64.zip"
           package="ClipuhApp-${VERSION}-full.nupkg"
+          tgz="clipuh-${TAG}-linux-x86_64.tar.gz"
           hash="$(cut -d' ' -f1 "dist/$zip.sha256")"
+          tgz_hash="$(cut -d' ' -f1 "dist-linux/$tgz.sha256")"
           setup_hash="$(cut -d' ' -f1 dist/clipuh-setup.exe.sha256)"
           cat > notes.md <<EOF
           ## Download
@@ -229,10 +298,18 @@ jobs:
 
           The \`.nupkg\` and \`releases.win.json\` files are for the updater.
 
+          Linux x86_64 (Ubuntu 24.04 or newer):
+
+          - \`$tgz\`: unpack it and run \`./install.sh\` (installs for your account into
+            \`~/.local\`). GStreamer (with the VA plugin), PipeWire and xdg-desktop-portal
+            come from your system, see \`README-LINUX.md\` inside. It does not update
+            itself: download the next release and run \`install.sh\` again.
+
           SHA-256:
 
           - \`clipuh-setup.exe\`: \`$setup_hash\`
           - \`$zip\`: \`$hash\`
+          - \`$tgz\`: \`$tgz_hash\`
 
           These files are **not code-signed** yet; Windows SmartScreen may warn on first start.
           The checksums detect a corrupted download, they do not prove who built the files.
@@ -246,6 +323,7 @@ jobs:
           gh release create "$TAG" "dist/$zip" "dist/$zip.sha256" \
             dist/clipuh-setup.exe dist/clipuh-setup.exe.sha256 \
             "dist/$package" dist/releases.win.json \
+            "dist-linux/$tgz" "dist-linux/$tgz.sha256" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "clipuh $TAG" \

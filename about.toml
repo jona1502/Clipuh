@@ -1,8 +1,10 @@
 # cargo-about configuration for THIRD_PARTY_NOTICES.md.
 # Regenerate with: scripts/licenses/generate-notices.sh (see docs/licensing.md).
 
-# Only the shipped target: clipuh.exe for Windows x64.
-targets = ["x86_64-pc-windows-msvc"]
+# The shipped targets: clipuh.exe for Windows x64 and clipuh for Linux x86_64.
+# cargo-about resolves each target's dependency graph and merges them, so a
+# crate used on either platform is listed once.
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 # Build scripts, proc-macro build helpers and test-only crates are not
 # distributed in clipuh.exe.
 ignore-build-dependencies = true
