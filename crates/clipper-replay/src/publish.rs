@@ -10,9 +10,9 @@
 //!   volumes without hard links fall back to a checked rename.
 //! - **Atomic visibility** on one volume: the final name appears complete or
 //!   not at all. The partial file always lives next to the final one.
-//! - **Not power-loss proof.** File contents are flushed before the commit
-//!   (`sync_all`, i.e. `FlushFileBuffers`), but the directory entry of the
-//!   rename itself is not forced to disk.
+//! - **Mostly power-loss safe.** File contents are flushed before the commit
+//!   (`sync_all`, i.e. `FlushFileBuffers` / `fsync`). On Unix the directory
+//!   entry of the commit is fsynced too; on Windows it is not forced to disk.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -88,6 +88,7 @@ fn commit_once(partial: &Path, final_path: &Path) -> io::Result<()> {
         Ok(()) => {
             // The clip is published; a leftover partial is only clutter.
             let _ = std::fs::remove_file(partial);
+            sync_parent(final_path);
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
@@ -100,8 +101,21 @@ fn commit_once(partial: &Path, final_path: &Path) -> io::Result<()> {
                     "the clip name is already taken",
                 ));
             }
-            std::fs::rename(partial, final_path).map_err(|_| link_error)
+            std::fs::rename(partial, final_path).map_err(|_| link_error)?;
+            sync_parent(final_path);
+            Ok(())
         }
+    }
+}
+
+/// Flushes the directory entry of a commit so it survives a power loss
+/// (best effort; the clip itself is already published).
+#[cfg(not(windows))]
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
 }
 

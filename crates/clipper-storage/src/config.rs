@@ -1172,6 +1172,13 @@ fn write_if_changed(path: &Path, contents: &[u8]) -> io::Result<()> {
 
     fs::rename(&temp_path, path)?;
     temp_guard.remove();
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        // Make the rename durable too (best effort; the file is in place).
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
