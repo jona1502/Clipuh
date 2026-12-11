@@ -1,1 +1,4 @@
-//! Reserved for the future platform linux implementation.
+//! Linux platform implementation.
+
+pub mod notify;
+pub mod tray;
