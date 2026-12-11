@@ -27,3 +27,10 @@ windows = { workspace = true, features = [
 
 [target.'cfg(windows)'.dev-dependencies]
 clipper-replay.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-channel.workspace = true
+clipper-editor = { path = "../clipper-editor" }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"

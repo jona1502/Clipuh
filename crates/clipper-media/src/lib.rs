@@ -18,3 +18,9 @@ mod audio_preview;
 
 #[cfg(windows)]
 pub mod notification_sound;
+
+// Linux: GStreamer backed implementations of the same public API.
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{notification_sound, player};
