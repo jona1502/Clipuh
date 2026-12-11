@@ -45,6 +45,8 @@ at the old file; the setting then shows as off and turning it on again rewrites 
      which wraps Velopack's setup in the Inno Setup wizard, see
      [Setup wizard](#setup-wizard)) and smoke-tests the installer
      ([`test-installer.ps1`](../scripts/release/test-installer.ps1));
+   - builds the Linux x86_64 archive on `ubuntu-24.04` (job `Build Linux x86_64`, see
+     [Linux](#linux)), in parallel to the Windows build;
    - waits for the `release` environment (if it has required reviewers), verifies the
      checksum and creates the GitHub Release with `gh release create --verify-tag`.
 
@@ -64,6 +66,8 @@ prereleases. Leading zeros, build metadata (`+…`) and other suffixes are rejec
 `scripts/release/check-version.test.sh` tests it and runs in every release workflow run.
 
 ### Assets
+
+Linux assets are listed under [Linux](#linux); Windows:
 
 | File | Contents |
 | --- | --- |
@@ -228,10 +232,57 @@ Before the first stable release with updates, publish two prereleases (for examp
 second, check the settings, clips and sign-in entry, try an update during a recording, and
 uninstall.
 
+## Linux
+
+Assets (published next to the Windows files; checksum format identical):
+
+| File | Contents |
+| --- | --- |
+| `clipuh-vX.Y.Z-linux-x86_64.tar.gz` | `clipuh`, `install.sh`, `clipuh.desktop`, `icons/hicolor/<size>/apps/clipuh.png` (16 to 512), `THIRD_PARTY_NOTICES.md`, `README-LINUX.md` |
+| `clipuh-vX.Y.Z-linux-x86_64.tar.gz.sha256` | `<sha256>  clipuh-vX.Y.Z-linux-x86_64.tar.gz` (`sha256sum -c` format) |
+
+- **Build:** `Build Linux x86_64` runs on `ubuntu-24.04` (so the binary needs glibc 2.39 or
+  newer), installs the -dev packages with
+  [`scripts/release/install-linux-deps.sh`](../scripts/release/install-linux-deps.sh)
+  (GStreamer base/bad, PipeWire, D-Bus, libclang, plus GPUI's Wayland/X11/xkbcommon/Vulkan/
+  fontconfig/OpenSSL packages; CI's Linux Clippy and test jobs use the same script) and runs
+  `cargo build --release --locked -p clipper-app --bin clipuh`.
+- **Packaging:** [`scripts/release/package-linux.sh`](../scripts/release/package-linux.sh)
+  `VERSION [OUTDIR]` checks that the binary is an x86-64 ELF, assembles the archive from
+  [`packaging/linux/`](../packaging/linux) (desktop file, `install.sh`, `README-LINUX.md`) and
+  `assets/branding/`, checks the archive holds exactly the expected files and writes the
+  checksum. The archive is reproducible (sorted, fixed owner and mtime).
+- **Install:** `install.sh` copies into `~/.local/bin`, `~/.local/share/applications` and
+  `~/.local/share/icons/hicolor` (`PREFIX=...` to change, `--uninstall` to remove). The
+  workflow tests it in a temporary `HOME`.
+- **Runtime dependencies** are not bundled: GStreamer 1.24+ (base, good, bad with the VA plugin
+  for `vah264enc`, `gstreamer1.0-pipewire`), PipeWire, `xdg-desktop-portal` with a desktop
+  backend, a VA-API driver, Vulkan drivers. The list for each distribution is in
+  `README-LINUX.md`. An AppImage is not built: it could not bundle the host's GPU drivers and
+  GStreamer plugins reliably, so the tar.gz is the only Linux asset for now.
+- **No auto-update:** Velopack is Windows-only. Linux users download the next release and run
+  `install.sh` again. Distribution packages (deb, rpm, Flatpak) are not part of the pipeline.
+- **Licenses:** `about.toml` lists both `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`,
+  so `THIRD_PARTY_NOTICES.md` covers the dependencies of both builds. Regenerate it with
+  `scripts/licenses/generate-notices.sh` whenever dependencies change; the `Licenses` CI job
+  fails on a stale file.
+
+Test packaging locally on Linux:
+
+```text
+cargo build --release --locked -p clipper-app --bin clipuh
+scripts/release/package-linux.sh 0.0.0-test dist
+(cd dist && sha256sum -c clipuh-v0.0.0-test-linux-x86_64.tar.gz.sha256)
+mkdir /tmp/t && tar -xzf dist/*.tar.gz -C /tmp/t && HOME=/tmp/t/home /tmp/t/clipuh-*/install.sh
+```
+
+Before tagging, smoke-test the extracted build on a real Wayland and an X11 session:
+portal permission prompt, capture, `vah264enc` encoding, tray icon, notifications.
+
 ## Dry runs
 
-PRs that touch the release workflow, `ci.yml`, `scripts/release/`, `crates/clipper-update/`
-or the `clipper-app` manifest/build script run the workflow up to the packaged artifact (uploaded to the run for
+PRs that touch the release workflow, `ci.yml`, `scripts/release/`, `packaging/linux/`, `crates/clipper-update/`
+or the `clipper-app` manifest/build script run the workflow up to the packaged artifacts (Windows and Linux, uploaded to the run for
 14 days), using the version currently in `Cargo.toml`. The publish job never runs for PRs.
 Publishing the installer and the update files has not been exercised yet; the first test
 should be the prereleases described in [Testing updates](#testing-updates).

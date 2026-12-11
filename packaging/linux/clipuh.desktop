@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=clipuh
+GenericName=Instant Replay recorder
+Comment=Record and clip your gameplay with Instant Replay
+Exec=clipuh
+Icon=clipuh
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=clip;replay;recording;game;capture;
+StartupWMClass=clipuh
