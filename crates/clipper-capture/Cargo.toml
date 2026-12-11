@@ -27,3 +27,14 @@ windows = { workspace = true, features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Linux capture: xdg-desktop-portal ScreenCast (ashpd, own zbus thread, no
+# tokio) feeding a PipeWire stream received through GStreamer.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
+async-channel.workspace = true
+futures-lite = "2"
+gstreamer = { version = "0.25", features = ["v1_24"] }
+gstreamer-app = { version = "0.25", features = ["v1_24"] }
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
+rustix = { version = "1", default-features = false, features = ["time"] }
