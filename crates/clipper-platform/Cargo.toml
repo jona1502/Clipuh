@@ -35,3 +35,9 @@ windows = { workspace = true, features = [
 ] }
 async-channel.workspace = true
 clipper-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log = "0.4"
+async-channel.workspace = true
+notify = { version = "8", default-features = false }
+rustix = { version = "1", features = ["fs", "process"] }
