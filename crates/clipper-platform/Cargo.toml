@@ -42,7 +42,6 @@ clipper-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 log = "0.4"
-ksni = { version = "0.3.9", features = ["blocking"] }
-notify-rust = { version = "4.19", default-features = false, features = ["z"] }
-png = "0.18"
-zbus = { version = "5", features = ["blocking-api"] }
+async-channel.workspace = true
+notify = { version = "8", default-features = false }
+rustix = { version = "1", features = ["fs", "process"] }
