@@ -12,12 +12,7 @@ use gstreamer_video::prelude::*;
 
 use super::trim::{self, mp4};
 
-pub struct Thumbnail {
-    pub width: u32,
-    pub height: u32,
-    /// Tightly packed BGRA, alpha 255.
-    pub bgra: Vec<u8>,
-}
+pub use crate::model::Thumbnail;
 
 /// Decodes one frame (~10% in, clamped to 0.5..=1 s) and downscales it to at
 /// most `max_width` pixels wide. Blocking: run off the UI thread.

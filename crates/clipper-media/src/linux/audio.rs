@@ -17,10 +17,10 @@ use gstreamer_app as gst_app;
 
 use super::trim::{self, mp4};
 
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const CHANNELS: u16 = 2;
-pub const MAX_FRAMES: usize = 8192;
-pub const MAX_BUCKETS: usize = 16_384;
+pub use crate::model::{
+    CHANNELS, MAX_BUCKETS, MAX_FRAMES, PcmChunk, SAMPLE_RATE, TrackWaveform, WaveformBucket,
+    WaveformSet,
+};
 const MAX_TRACKS: usize = 32;
 const CACHE_FILES: usize = 4;
 const CANCELLED: &str = "audio operation cancelled";
@@ -28,15 +28,6 @@ const CANCELLED: &str = "audio operation cancelled";
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(20);
 /// A decode that yields nothing for this long has stalled.
 const STALL: Duration = Duration::from_secs(20);
-
-/// Stereo, interleaved 48 kHz float samples in the original source time domain.
-/// Decoded chunks retain their actual stream index. Mixed chunks use u32::MAX.
-#[derive(Debug)]
-pub struct PcmChunk {
-    pub stream_index: u32,
-    pub timestamp: Duration,
-    pub samples: Vec<f32>,
-}
 
 /// Discovers actual audio streams, including their original indices and format.
 /// Missing semantic labels never become fabricated game/microphone identities.
@@ -621,22 +612,6 @@ impl MixDecoder {
         self.cursor += frames as u64;
         Ok(Some(chunk))
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WaveformBucket {
-    pub peak: f32,
-    pub rms: f32,
-}
-#[derive(Clone, Debug)]
-pub struct TrackWaveform {
-    pub stream_index: u32,
-    pub buckets: Vec<WaveformBucket>,
-}
-#[derive(Clone, Debug)]
-pub struct WaveformSet {
-    pub duration: Duration,
-    pub tracks: Vec<TrackWaveform>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
