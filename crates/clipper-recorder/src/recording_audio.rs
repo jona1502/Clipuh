@@ -39,8 +39,6 @@
 //! Each source passes through its linked stereo gate before ramped gain and
 //! limiting, then feeds both mix and isolated tracks. Thresholds therefore
 //! remain independent of gain, Mute and Solo. Gating changes no timestamps.
-// Until the Linux worker drives it, only `planned_audio_tracks` is used there.
-#![cfg_attr(not(windows), allow(dead_code))]
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
@@ -1150,6 +1148,7 @@ impl RecordingAudio {
 
     /// Session time up to which audio has been rendered (the time base of the
     /// encoder's packets).
+    #[cfg(target_os = "linux")]
     pub fn position_ticks(&self) -> i64 {
         self.mixer.position_ticks()
     }

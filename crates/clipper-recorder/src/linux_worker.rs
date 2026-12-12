@@ -913,7 +913,7 @@ mod tests {
     #[test]
     fn recording_names_follow_the_shared_scheme() {
         let name = recording_file_name(2026, 3, 4, 5, 6, 7);
-        assert_eq!(name, "Clipper_Recording_2026-03-04_05-06-07.mp4");
+        assert_eq!(name, "Clipper_2026-03-04_05-06-07.mp4");
         let (year, ..) = local_time();
         assert!(year >= 2024, "{year}");
     }

@@ -228,12 +228,18 @@ pub(crate) fn open_portal(
         }
         Err(error) => return Err(capture_failure(&error)),
     };
-    let granted = session.restore_token().map(str::to_owned);
-    let token_change = (granted.as_deref() != token).then_some(granted);
     Ok(Opened {
+        token_change: token_change(token, session.restore_token()),
         source: Box::new(PortalSource(session)),
-        token_change,
     })
+}
+
+/// What to tell the settings after a start: `None` when the stored token is
+/// still the one to keep, `Some(new)` when it must be replaced by `new` (a
+/// fresh grant), `Some(None)` when the stored one was rejected and the portal
+/// granted nothing (it must not be offered again).
+fn token_change(stored: Option<&str>, granted: Option<&str>) -> Option<Option<String>> {
+    (granted != stored).then(|| granted.map(str::to_owned))
 }
 
 /// Whether a failed start with a stored token is worth repeating without it:
@@ -1173,6 +1179,22 @@ mod tests {
             clip_end(video_end, Some((video_end - 1_000_000, 9 * second))),
             video_end
         );
+    }
+
+    #[test]
+    fn the_stored_token_follows_what_the_portal_grants() {
+        // First start: no token yet, the dialog grants one.
+        assert_eq!(token_change(None, Some("a")), Some(Some("a".to_owned())));
+        // Later start with the stored token: unchanged, nothing to store.
+        assert_eq!(token_change(Some("a"), Some("a")), None);
+        // The portal rotates tokens: always keep the newest.
+        assert_eq!(
+            token_change(Some("a"), Some("b")),
+            Some(Some("b".to_owned()))
+        );
+        // A rejected token and a portal that grants none: forget it.
+        assert_eq!(token_change(Some("a"), None), Some(None));
+        assert_eq!(token_change(None, None), None);
     }
 
     #[test]
