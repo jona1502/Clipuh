@@ -18,3 +18,8 @@ mod audio_preview;
 
 #[cfg(windows)]
 pub mod notification_sound;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{audio, exact, thumbnail, trim};
