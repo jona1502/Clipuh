@@ -188,10 +188,11 @@ jobs:
           tar -xzf "dist/clipuh-v${VERSION}-linux-x86_64.tar.gz" -C "$tmp"
           HOME="$tmp/home" "$tmp/clipuh-v${VERSION}-linux-x86_64/install.sh"
           test -x "$tmp/home/.local/bin/clipuh"
-          test -f "$tmp/home/.local/share/applications/clipuh.desktop"
+          test -f "$tmp/home/.local/share/applications/dev.clipuh.Clipuh.desktop"
           test -f "$tmp/home/.local/share/icons/hicolor/256x256/apps/clipuh.png"
           HOME="$tmp/home" "$tmp/clipuh-v${VERSION}-linux-x86_64/install.sh" --uninstall
           test ! -e "$tmp/home/.local/bin/clipuh"
+          test ! -e "$tmp/home/.local/share/applications/dev.clipuh.Clipuh.desktop"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clipuh-linux-x86_64
