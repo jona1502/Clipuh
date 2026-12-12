@@ -38,9 +38,20 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 [target.'cfg(target_os = "linux")'.dependencies]
+# GlobalShortcuts portal (Wayland). async-std = zbus' own executor thread, no tokio.
+ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
+async-io = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
 ksni = { version = "0.3.9", features = ["blocking"] }
 notify = { version = "8", default-features = false }
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }
 png = "0.18"
 rustix = { version = "1", features = ["fs", "process"] }
+serde_json = "1"
+# XGrabKey (X11 sessions) and _NET_ACTIVE_WINDOW (X11 / XWayland).
+x11rb = { version = "0.13", features = ["randr", "xkb"] }
 zbus = { version = "5", features = ["blocking-api"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Synthetic key presses for the X11 hotkey test.
+x11rb = { version = "0.13", features = ["randr", "xkb", "xtest"] }
