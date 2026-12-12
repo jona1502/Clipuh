@@ -24,3 +24,9 @@ windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+# Linux: frames are GStreamer samples (capture hands them to the VA-API
+# encoder as they are) and local time for file names comes from GLib.
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = { version = "0.25", features = ["v1_24"] }
+gstreamer-app = { version = "0.25", features = ["v1_24"] }

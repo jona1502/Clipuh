@@ -1148,6 +1148,12 @@ impl RecordingAudio {
         self.origin
     }
 
+    /// Session time up to which audio has been rendered (the time base of the
+    /// encoder's packets).
+    pub fn position_ticks(&self) -> i64 {
+        self.mixer.position_ticks()
+    }
+
     /// Tolerant mode: audio gaps become silence plus a counter (see
     /// [`RecordingAudio::glitched_frames`]), a lost device only turns its
     /// source `Waiting` and a dead one `Failed`. Replay starts this way; a
