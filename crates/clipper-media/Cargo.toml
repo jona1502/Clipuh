@@ -33,6 +33,8 @@ clipper-replay.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 async-channel.workspace = true
 clipper-editor = { path = "../clipper-editor" }
+clipper-replay.workspace = true
 gstreamer = "0.25"
 gstreamer-app = "0.25"
+gstreamer-audio = "0.25"
 gstreamer-video = "0.25"
