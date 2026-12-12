@@ -14,3 +14,8 @@ pub mod trim;
 /// Error text of every backend that is not written yet.
 pub(crate) const NOT_YET_SUPPORTED: &str =
     "media playback and editing are not yet supported on Linux";
+
+/// Initialises GStreamer (idempotent).
+pub(crate) fn init() -> Result<(), String> {
+    gstreamer::init().map_err(|error| format!("GStreamer could not start: {error}"))
+}
