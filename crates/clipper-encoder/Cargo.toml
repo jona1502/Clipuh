@@ -23,3 +23,10 @@ windows = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
 ] }
+
+# Linux: hardware H.264 through GStreamer's VA-API elements (vah264enc and
+# vapostproc). Needs the GStreamer 1.22+ runtime with gst-plugins-bad (`va`).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
