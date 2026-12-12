@@ -108,17 +108,33 @@ impl From<gst::glib::BoolError> for CaptureError {
     }
 }
 
-/// Notifications raised on a GStreamer/portal thread. Handlers must not block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureSignal {
-    FrameArrived,
-    /// The stream ended: the portal share was revoked, the compositor or
-    /// PipeWire went away, or the pipeline failed. Raised once.
-    /// [`CaptureSession::close_reason`] has the details.
-    SourceClosed,
-}
+// `CaptureSignal::SourceClosed` on Linux means the stream ended: the portal
+// share was revoked, the compositor or PipeWire went away, or the pipeline
+// failed. It is raised once; [`CaptureSession::close_reason`] has the details.
+pub use crate::{CaptureSignal, SignalHandler};
 
-pub type SignalHandler = Box<dyn Fn(CaptureSignal) + Send + Sync + 'static>;
+/// The sources the portal can be asked for. The portal shows its own picker
+/// and reveals no monitor or window list beforehand, so these are two generic
+/// entries (`id` 0) that select monitor or window mode for
+/// [`CaptureSession::start`]. Fails with [`CaptureError::Unsupported`] when
+/// GStreamer's PipeWire plugin is missing.
+pub fn list_sources() -> Result<Vec<CaptureSource>, CaptureError> {
+    gst::init().map_err(|error| CaptureError::Pipeline(error.to_string()))?;
+    if gst::ElementFactory::find("pipewiresrc").is_none() {
+        return Err(CaptureError::Unsupported);
+    }
+    let entry = |kind, name: &str| CaptureSource {
+        kind,
+        id: 0,
+        name: name.to_owned(),
+        width: 0,
+        height: 0,
+    };
+    Ok(vec![
+        entry(SourceKind::Monitor, "Screen (choose in the system dialog)"),
+        entry(SourceKind::Window, "Window (choose in the system dialog)"),
+    ])
+}
 
 /// What the portal dialog offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,10 +226,29 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
+    /// The OS-neutral entry point (same signature as the Windows backend).
+    /// The portal, not `source`, decides what is captured; the source only
+    /// picks monitor or window mode (see [`list_sources`]). Uses the default
+    /// [`CaptureOptions`]: no stored restore token, so the share dialog shows.
+    /// Use [`start_with`](Self::start_with) to pass a token or tune the stream.
+    pub fn start(source: &CaptureSource, signal: SignalHandler) -> Result<Self, CaptureError> {
+        let options = CaptureOptions {
+            target: match source.kind {
+                SourceKind::Monitor => CaptureTarget::Monitor,
+                SourceKind::Window => CaptureTarget::Window,
+            },
+            ..CaptureOptions::default()
+        };
+        Self::start_with(&options, signal)
+    }
+
     /// Opens the portal (blocking while the user answers the dialog, if
     /// shown) and starts receiving frames. The signal handler is called on
     /// GStreamer / portal threads and must not block.
-    pub fn start(options: &CaptureOptions, signal: SignalHandler) -> Result<Self, CaptureError> {
+    pub fn start_with(
+        options: &CaptureOptions,
+        signal: SignalHandler,
+    ) -> Result<Self, CaptureError> {
         gst::init().map_err(|e| CaptureError::Pipeline(e.to_string()))?;
         for factory in ["pipewiresrc", "appsink"] {
             if gst::ElementFactory::find(factory).is_none() {
@@ -369,6 +404,13 @@ impl CaptureSession {
     /// [`try_next_frame`](Self::try_next_frame) when the stream is resized).
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Paces capture to the target frame rate. PipeWire fixes the rate when
+    /// the stream negotiates ([`CaptureOptions::max_fps`]), so this cannot
+    /// change a running session and always returns `false`.
+    pub fn set_target_fps(&self, _fps: u32) -> bool {
+        false
     }
 
     /// Frames received so far, including the ones superseded by a newer
@@ -652,8 +694,8 @@ mod tests {
     #[test]
     #[ignore = "needs a Wayland session with the ScreenCast portal (shows a dialog without a token)"]
     fn monitor_capture_delivers_frame() {
-        let mut session =
-            CaptureSession::start(&CaptureOptions::default(), Box::new(|_| {})).expect("start");
+        let mut session = CaptureSession::start_with(&CaptureOptions::default(), Box::new(|_| {}))
+            .expect("start");
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if let Some(frame) = session.try_next_frame().expect("frame") {

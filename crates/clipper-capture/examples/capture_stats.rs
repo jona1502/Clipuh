@@ -189,7 +189,7 @@ mod linux {
         let closed = Arc::new(AtomicBool::new(false));
         let (w, c) = (Arc::clone(&wakes), Arc::clone(&closed));
         let started = Instant::now();
-        let mut session = match CaptureSession::start(
+        let mut session = match CaptureSession::start_with(
             &options,
             Box::new(move |signal| match signal {
                 CaptureSignal::FrameArrived => {
