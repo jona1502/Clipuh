@@ -26,7 +26,6 @@
 //! without it, the portal derives an id from the launching scope (works, but
 //! the shortcut is then listed under that scope's name).
 
-use std::fmt;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
