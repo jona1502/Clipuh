@@ -31,5 +31,14 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+/// The current OS's capture engine: [`windows`] on Windows, [`linux`] on Linux.
+#[cfg(target_os = "linux")]
+pub use self::linux as os;
+/// The current OS's capture engine: [`windows`] on Windows, [`linux`] on Linux.
+/// Both expose the same API (`AudioCapture`, `DefaultDeviceWatcher`,
+/// `list_devices`, `list_audio_applications`, `capabilities`, ...).
+#[cfg(target_os = "windows")]
+pub use self::windows as os;
+
 pub use defaults::DefaultDevices;
 pub use types::*;

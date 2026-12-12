@@ -38,22 +38,7 @@ use crate::types::{
     SAMPLE_RATE, TICKS_PER_SECOND, TrackInfo,
 };
 
-/// Final counters per track after `stop`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CaptureSummary {
-    pub frames: Vec<u64>,
-    pub dropped_frames: Vec<u64>,
-}
-
-/// Capture that ended after a removal or a part change; the consumer
-/// releases the matching mixer state (see [`AudioCapture::take_finished`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Finished {
-    /// One stream of `track` stopped and every packet of it was read.
-    Input { track: usize, input: u64 },
-    /// A removed track stopped and every packet of it was read.
-    Track(usize),
-}
+pub use crate::types::{CaptureSummary, Finished};
 
 /// One capture stream's ring.
 struct InputRing {

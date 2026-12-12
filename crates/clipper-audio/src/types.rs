@@ -194,6 +194,33 @@ pub enum AudioEvent {
     Failed { track: usize, message: String },
 }
 
+/// Final counters per track after `stop`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSummary {
+    pub frames: Vec<u64>,
+    pub dropped_frames: Vec<u64>,
+}
+
+/// Capture that ended after a removal or a part change; the consumer
+/// releases the matching mixer state (see [`AudioCapture::take_finished`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// One stream of `track` stopped and every packet of it was read.
+    Input { track: usize, input: u64 },
+    /// A removed track stopped and every packet of it was read.
+    Track(usize),
+}
+
+/// An application with an audio session on an active render endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioApplication {
+    /// Executable file name (`game.exe`, or `game` where there is no extension).
+    pub executable: String,
+    /// Session display name, or the executable without `.exe`.
+    pub name: String,
+    pub playing: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum AudioError {
     /// Requested feature needs a newer Windows version.
