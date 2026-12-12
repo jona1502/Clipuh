@@ -315,3 +315,51 @@ fn linux_e2e_manual_recording_writes_a_valid_mp4() {
     drop(recorder);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+#[ignore = "needs a running PipeWire; records 2 s of silence"]
+fn linux_e2e_audio_test_writes_a_silent_wav() {
+    let out = scratch("audio-test");
+    let recorder = Recorder::spawn(16, 256).unwrap();
+    let handle = recorder.handle();
+    handle
+        .send(RecorderCommand::StartAudioTest {
+            options: silent_audio(),
+            output_directory: out.clone(),
+        })
+        .unwrap();
+    wait_for(&handle, Duration::from_secs(30), |event| match event {
+        RecorderEvent::AudioTestStarted => Some(()),
+        RecorderEvent::AudioTestFinished { error, .. } => panic!("did not start: {error:?}"),
+        _ => None,
+    });
+    let mut levels = 0;
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        while let Ok(event) = handle.events().try_recv() {
+            if matches!(event, RecorderEvent::AudioLevels(_)) {
+                levels += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    handle.send(RecorderCommand::StopAudioTest).unwrap();
+    let path = wait_for(&handle, Duration::from_secs(10), |event| match event {
+        RecorderEvent::AudioTestFinished { path, error } => {
+            assert_eq!(error, None);
+            path
+        }
+        _ => None,
+    });
+    println!("{levels} level reports; wav {}", path.display());
+    let wave = std::fs::read(&path).unwrap();
+    assert_eq!(&wave[..4], b"RIFF");
+    assert_eq!(&wave[8..12], b"WAVE");
+    let data = u32::from_le_bytes(wave[40..44].try_into().unwrap()) as usize;
+    assert_eq!(wave.len(), data + 44);
+    let seconds = data as f64 / 192_000.0;
+    assert!((1.0..=3.0).contains(&seconds), "{seconds} s of audio");
+    assert!(wave[44..].iter().all(|byte| *byte == 0), "silent source");
+    drop(recorder);
+    let _ = std::fs::remove_dir_all(&out);
+}
