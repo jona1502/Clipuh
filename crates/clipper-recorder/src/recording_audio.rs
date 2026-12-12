@@ -2254,10 +2254,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn a_remainder_on_a_missing_device_fails_a_strict_start() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![
@@ -2435,10 +2431,6 @@ mod tests {
     /// A replay starts without the microphone and waits for it: the track
     /// and its slot stay, audio arrives once the device appears.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn tolerant_start_waits_for_a_missing_microphone() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2459,10 +2451,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn strict_start_fails_for_a_missing_microphone() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2488,10 +2476,6 @@ mod tests {
     /// yet the output timeline continues where it was, in order, and a source
     /// that waits for its device is not counted as lost audio.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn rebase_moves_both_origins_and_keeps_output_contiguous() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2534,10 +2518,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn unavailable_explicit_devices_fail_before_recording_starts() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2666,10 +2646,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn a_manual_recording_keeps_its_fixed_layout() {
         let sources = options(vec![source(
             1,
@@ -2706,10 +2682,6 @@ mod tests {
     /// Start empty; add A; add B; remove A; add C; toggle separate tracks off
     /// and on: slots, timeline and capture stay correct, nothing restarts.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn a_replay_follows_live_changes_without_restarting_capture() {
         let defaults = DefaultDevices::default();
         let mut audio = start_replay(&replay_options(Vec::new(), true));
@@ -2778,10 +2750,6 @@ mod tests {
     /// isolated tracks) and follows the toggle; gains and gates survive every
     /// change.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn replay_states_gains_and_gates_follow_each_change() {
         let defaults = DefaultDevices::default();
         let mut quiet = ghost_mic(1);
@@ -2877,10 +2845,6 @@ mod tests {
     /// An automatic restart builds its start state from the stored options,
     /// including the toggle: no slot is owned with separate tracks off.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn a_restart_from_stored_options_builds_the_right_start_state() {
         let sources = vec![ghost_mic(1), ghost_mic(2)];
         for (separate, expected) in [(true, vec![Some(0), Some(1)]), (false, vec![None, None])] {
@@ -2922,10 +2886,6 @@ mod tests {
     /// shifted time; a start of the video timeline later than the session
     /// start (`start_at`) does not move a change made before it.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn ownership_times_stay_session_time_across_a_stall_and_a_late_video_start() {
         let defaults = DefaultDevices::default();
         // A source added before the video starts (mixer position 0).
@@ -3363,10 +3323,6 @@ mod tests {
     /// no watcher is ever started for them: the only code that creates one is
     /// the start of a replay session.
     #[test]
-    #[cfg_attr(
-        not(windows),
-        ignore = "TODO(linux): needs the real capture engine of the platform"
-    )]
     fn a_manual_recording_has_no_default_device_watcher() {
         let sources = options(vec![source(
             1,
