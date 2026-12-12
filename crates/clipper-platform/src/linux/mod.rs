@@ -1,1 +1,4 @@
-//! Reserved for the future platform linux implementation.
+//! Linux platform implementation (work in progress, see the sibling modules).
+
+pub mod foreground;
+pub mod hotkey;
