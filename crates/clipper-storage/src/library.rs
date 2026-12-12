@@ -394,7 +394,15 @@ fn file_id(path: &Path, metadata: &fs::Metadata) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+/// Device and inode: stable when the file is renamed or rewritten in place,
+/// like the Windows file index.
+#[cfg(unix)]
+fn file_id(_path: &Path, metadata: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!("unix:{:x}:{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(any(windows, unix)))]
 fn file_id(path: &Path, metadata: &fs::Metadata) -> Option<String> {
     Some(fallback_file_id(path, metadata))
 }
@@ -420,6 +428,7 @@ fn native_file_id(path: &Path) -> io::Result<Option<String>> {
     )))
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 fn fallback_file_id(path: &Path, metadata: &fs::Metadata) -> String {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let canonical = canonical
