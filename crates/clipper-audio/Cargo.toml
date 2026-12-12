@@ -29,3 +29,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Wdk_System_SystemServices",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.10"
+rustix = { version = "1", default-features = false, features = ["std", "time"] }
