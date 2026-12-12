@@ -3,7 +3,7 @@
 Unpack the archive and run `./install.sh` to install for your account:
 
 - `~/.local/bin/clipuh`
-- `~/.local/share/applications/clipuh.desktop`
+- `~/.local/share/applications/dev.clipuh.Clipuh.desktop`
 - `~/.local/share/icons/hicolor/<size>/apps/clipuh.png`
 
 `./install.sh --uninstall` removes them again (settings and clips are kept). You can also
@@ -14,12 +14,15 @@ run `./clipuh` straight from the unpacked folder.
 The binary is built on Ubuntu 24.04 (glibc 2.39) and links the system libraries, so it needs
 a distribution at least that recent. GStreamer plugins and the portal come from your system:
 
-- GStreamer 1.24 or newer: base, good and bad plugin sets, including the VA plugin
-  (`vah264enc`; needs a VA-API driver for your GPU, for example `mesa-va-drivers` or
-  `intel-media-va-driver`), plus `gstreamer1.0-pipewire`.
+- GStreamer 1.24 or newer: the base, good and bad plugin sets, including the VA plugin
+  (`vah264enc`; needs a Mesa VA-API driver such as radeonsi, or `intel-media-va-driver`
+  (iHD) on Intel). `pipewiresrc` comes from PipeWire's GStreamer plugin
+  (`gstreamer1.0-pipewire` on Debian/Ubuntu, `gst-plugin-pipewire` on Arch).
+- An AAC encoder plugin: `gst-libav` (`avenc_aac`; `gstreamer1.0-libav` on Debian/Ubuntu).
+  The current build records video only, so this is a recommendation for audio.
 - PipeWire (with WirePlumber) for screen and audio capture.
-- `xdg-desktop-portal` and a backend for your desktop (`-gnome`, `-kde`, `-gtk`, `-wlr`,
-  `-hyprland`). Screen capture asks for permission through it.
+- `xdg-desktop-portal` and a backend for your desktop (`-hyprland`, `-kde`, `-gnome`, `-wlr`,
+  `-gtk`). Screen capture and the global hotkey go through it.
 - A Wayland or X11 session, Vulkan drivers, a D-Bus session bus. A system tray (StatusNotifier)
   is optional; GNOME needs the AppIndicator extension.
 
@@ -27,13 +30,33 @@ Debian/Ubuntu:
 
 ```text
 sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-pipewire pipewire wireplumber xdg-desktop-portal xdg-desktop-portal-gnome \
-  mesa-va-drivers mesa-vulkan-drivers
+  gstreamer1.0-libav gstreamer1.0-pipewire pipewire wireplumber xdg-desktop-portal \
+  xdg-desktop-portal-gnome mesa-va-drivers mesa-vulkan-drivers
 ```
 
-Fedora: `gstreamer1-plugins-{base,good,bad-free} pipewire-gstreamer pipewire xdg-desktop-portal-gnome`
-(H.264 encoders may need RPM Fusion). Arch: `gst-plugins-base gst-plugins-good gst-plugins-bad
-gst-plugin-pipewire gst-plugin-va pipewire xdg-desktop-portal-<backend>`.
+Fedora: `gstreamer1-plugins-{base,good,bad-free} gstreamer1-plugin-libav pipewire-gstreamer
+pipewire xdg-desktop-portal-gnome` (H.264 encoders may need RPM Fusion). Arch:
+`gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav gst-plugin-pipewire gst-plugin-va
+pipewire xdg-desktop-portal-<backend>`.
+
+## First start and the global hotkey
+
+The first time you start Instant Replay, the desktop shows a screen sharing (screencast)
+permission dialog. Choose the monitor or window to record; the choice is remembered, so later
+starts do not ask again.
+
+The "save replay" hotkey is a global shortcut that goes through the GlobalShortcuts portal, using the
+app id `dev.clipuh.Clipuh` (hence the desktop file `dev.clipuh.Clipuh.desktop`).
+
+- KDE and GNOME: the portal asks once to confirm or change the key. Change it later in the
+  desktop's keyboard shortcut settings.
+- Hyprland: the key is bound in `hyprland.conf`, for example
+  `bind = SUPER, F9, global, dev.clipuh.Clipuh:save-replay`
+  (then `hyprctl reload`). The shortcut id is `save-replay`.
+- sway and other wlroots compositors: `xdg-desktop-portal-wlr` does not implement the
+  GlobalShortcuts portal, so clipuh cannot register the hotkey there. A compositor that
+  offers the portal binds it in its own config the way Hyprland does (app id
+  `dev.clipuh.Clipuh`, shortcut id `save-replay`); otherwise save replays from the app or tray.
 
 ## Updates
 

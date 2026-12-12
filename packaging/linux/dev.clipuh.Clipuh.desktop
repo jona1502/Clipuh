@@ -8,4 +8,4 @@ Icon=clipuh
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
 Keywords=clip;replay;recording;game;capture;
-StartupWMClass=clipuh
+StartupWMClass=dev.clipuh.Clipuh
