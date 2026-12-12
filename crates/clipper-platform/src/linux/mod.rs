@@ -18,11 +18,3 @@ pub mod watch;
 
 /// Error text of every backend that is not written yet.
 pub(crate) const NOT_YET_SUPPORTED: &str = "not yet supported on Linux";
-
-/// `io::Error` of kind `Unsupported` saying `what` is not written yet.
-pub(crate) fn unsupported(what: &str) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        format!("{what}: {NOT_YET_SUPPORTED}"),
-    )
-}
