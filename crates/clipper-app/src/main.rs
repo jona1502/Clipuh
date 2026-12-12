@@ -1,22 +1,22 @@
 #![forbid(unsafe_code)]
 // Release builds are GUI programs: no console window opens with the app, and
 // closing one cannot kill it. Debug builds keep the console for development.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui::actions;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 actions!(clipper_app, [Quit]);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     // First of all: during an installation or removal Velopack starts
     // clipuh.exe only to run these hooks, which then end the process. They
     // must not wait for the single-instance lock or open a window.
     clipper_update::run_startup_hooks(
-        || update_autostart(clipper_platform::windows::startup::adopt),
-        || update_autostart(clipper_platform::windows::startup::release),
+        || update_autostart(clipper_platform::os::startup::adopt),
+        || update_autostart(clipper_platform::os::startup::release),
     );
     if let Err(error) = run() {
         // Release builds have no console: the box is what the user sees.
@@ -30,14 +30,14 @@ fn main() {
                 dir.display()
             ));
         }
-        clipper_platform::windows::dialog::show_error("clipuh", &text);
+        clipper_platform::os::dialog::show_error("clipuh", &text);
         offer_update_after_failed_start();
         std::process::exit(1);
     }
 }
 
 /// Best effort: a failure must not fail the installation or removal.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn update_autostart(change: fn(&std::path::Path) -> std::io::Result<()>) {
     if let Ok(executable) = std::env::current_exe() {
         let _ = change(&executable);
@@ -47,9 +47,9 @@ fn update_autostart(change: fn(&std::path::Path) -> std::io::Result<()>) {
 /// A version that cannot start (for example because of a settings file it
 /// rejects) never shows the update controls, so a fixed version is offered
 /// here. Does nothing if this installation cannot update itself.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn offer_update_after_failed_start() {
-    use clipper_platform::windows::dialog;
+    use clipper_platform::os::dialog;
 
     let Some(updater) = clipper_update::Updater::detect() else {
         return;
@@ -76,20 +76,20 @@ fn offer_update_after_failed_start() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("Clipper currently runs on Windows only.");
+    eprintln!("clipuh runs on Windows and Linux only.");
     std::process::exit(1);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::cell::Cell;
     use std::rc::Rc;
 
     use clipper_core::recording::RecorderCommand;
-    use clipper_platform::windows::hotkey::GlobalHotkey;
-    use clipper_platform::windows::tray::{Tray, TrayCommand};
+    use clipper_platform::os::hotkey::GlobalHotkey;
+    use clipper_platform::os::tray::{Tray, TrayCommand};
     use clipper_recorder::Recorder;
     use clipper_storage::AppConfig;
     use clipper_ui::ClipperWindow;
@@ -99,7 +99,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     use clipper_diagnostics::log;
-    use clipper_platform::windows::single_instance::{self, Instance};
+    use clipper_platform::os::single_instance::{self, Instance};
 
     // One clipuh per user session: a second start (autostart plus a manual
     // launch) would run a second replay, tray icon and hotkey. It hands over
@@ -140,7 +140,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report.summary(),
             clipper_diagnostics::default_log_dir().display()
         );
-        clipper_platform::windows::dialog::show_error("clipuh", &text);
+        clipper_platform::os::dialog::show_error("clipuh", &text);
     });
     log::info!(
         "clipuh {} starting (pid {})",
@@ -333,7 +333,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(instance_lock);
 
     if let Some(error) = update_error {
-        clipper_platform::windows::dialog::show_error(
+        clipper_platform::os::dialog::show_error(
             "clipuh",
             &format!(
                 "The update could not be installed:\n\n{error}\n\nStart clipuh again to keep using the current version."

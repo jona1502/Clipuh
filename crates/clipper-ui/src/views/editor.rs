@@ -14,7 +14,7 @@ use clipper_editor::{AudioTrack, EditSession, format_timestamp, parse_timestamp}
 use clipper_media::audio::WaveformSet;
 use clipper_media::player::{Player, PlayerEvent, PlayerFrame};
 use clipper_media::trim::{self, TrimOutcome};
-use clipper_platform::windows::shell;
+use clipper_platform::os::shell;
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, MouseButton, ObjectFit,

@@ -61,7 +61,7 @@ impl VolumeUsage {
 /// Blocking: queries the volume of the recordings folder.
 #[allow(dead_code)] // used by the sidebar once wired
 pub(crate) fn load(recordings_dir: &Path) -> StorageStatus {
-    match clipper_platform::windows::disk::volume_space(recordings_dir) {
+    match clipper_platform::os::disk::volume_space(recordings_dir) {
         Ok(s) if s.total_bytes > 0 => StorageStatus::Ready(VolumeUsage {
             total_bytes: s.total_bytes,
             free_bytes: s.free_bytes,

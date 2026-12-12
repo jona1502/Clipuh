@@ -4,14 +4,12 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use clipper_audio::DeviceFlow;
-use clipper_audio::windows::{
-    AudioApplication, capabilities, list_audio_applications, list_devices,
-};
+use clipper_audio::os::{AudioApplication, capabilities, list_audio_applications, list_devices};
 use clipper_core::recording::{
     AudioSourceState, AudioSourceStatus, MAX_AUDIO_GAIN_PERCENT, MAX_RECORDED_AUDIO_SOURCES,
     NoiseGateSettings, RecorderCommand, SourceLevel,
 };
-use clipper_platform::windows::tray;
+use clipper_platform::os::tray;
 use clipper_storage::{AudioSourceSettings, AudioSourceType, MAX_AUDIO_SOURCES};
 use gpui::prelude::*;
 use gpui::{

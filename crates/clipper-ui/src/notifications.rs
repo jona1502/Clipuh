@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clipper_platform::windows::{notify, shell};
+use clipper_platform::os::{notify, shell};
 use clipper_storage::NotificationSettings;
 use gpui::prelude::*;
 use gpui::{

@@ -12,8 +12,8 @@ mod updates;
 
 use clipper_core::hotkey::Hotkey;
 use clipper_core::recording::{RecorderCommand, RecorderEvent, RecorderHandle};
-use clipper_platform::windows::hotkey::HotkeyHandle;
-use clipper_platform::windows::tray::{TrayCommand, TrayHandle};
+use clipper_platform::os::hotkey::HotkeyHandle;
+use clipper_platform::os::tray::{TrayCommand, TrayHandle};
 use clipper_storage::AppConfig;
 use gpui::prelude::*;
 use gpui::{
@@ -261,7 +261,7 @@ pub struct ClipperWindow {
     /// The settings were flushed for the quit, see [`Self::save_config_on_quit`].
     config_saved_on_quit: bool,
     audio_devices: Vec<clipper_audio::AudioDevice>,
-    audio_apps: Vec<clipper_audio::windows::AudioApplication>,
+    audio_apps: Vec<clipper_audio::os::AudioApplication>,
     audio_capabilities: Option<clipper_audio::AudioCapabilities>,
     /// Open target dropdown: (mixer source id, highlighted row).
     audio_menu: Option<(u32, usize)>,
@@ -515,8 +515,8 @@ impl ClipperWindow {
         let accent_input = settings::accent_input(&config, window, cx);
         let settings_scroll = gpui::ScrollHandle::new();
         // System mode follows the OS light/dark setting the moment it changes.
-        cx.observe_window_appearance(window, |this, _, cx| {
-            crate::theme::apply(&this.config.appearance, cx)
+        cx.observe_window_appearance(window, |this, window, cx| {
+            crate::theme::apply_for(&this.config.appearance, window.appearance(), cx)
         })
         .detach();
 

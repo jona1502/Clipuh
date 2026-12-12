@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use clipper_platform::windows::shell;
+use clipper_platform::os::shell;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Div, ObjectFit, RenderImage, SharedString, Window, anchored, deferred,

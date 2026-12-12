@@ -157,13 +157,13 @@ pub(crate) fn system_info(
     encoder: Option<&str>,
     recent_error: Option<&str>,
 ) -> SystemInfo {
-    let gpus = clipper_platform::windows::system_info::gpu_adapters();
+    let gpus = clipper_platform::os::system_info::gpu_adapters();
     let video = &config.video;
     let replay = &config.replay;
     let enabled_sources = config.audio.sources.iter().filter(|s| s.enabled).count();
     SystemInfo {
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        windows_version: clipper_platform::windows::system_info::windows_version(),
+        windows_version: clipper_platform::os::system_info::os_version(),
         gpu: (!gpus.is_empty()).then(|| gpus.join("; ")),
         capture_backend: Some("Windows Graphics Capture".into()),
         encoder: encoder.map(|name| format!("Media Foundation H.264 ({name})")),
@@ -276,7 +276,10 @@ mod tests {
 
     #[test]
     fn logged_file_names_drop_their_folders() {
+        #[cfg(windows)]
         let path = Path::new(r"C:\Users\someone\Videos\clipuh\Clip 1.mp4");
+        #[cfg(not(windows))]
+        let path = Path::new("/home/someone/Videos/clipuh/Clip 1.mp4");
         assert_eq!(file_name(path), "Clip 1.mp4");
     }
 
