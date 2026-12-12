@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn reports_a_version() {
-        let version = windows_version().expect("os-release readable");
+        let version = os_version().expect("os-release readable");
         assert!(version.contains("kernel"), "{version}");
     }
 
