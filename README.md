@@ -98,7 +98,8 @@ Hardware validation so far was done on an AMD Radeon RX 9070 XT. NVIDIA and Inte
 the same Media Foundation path but have not been measured; no list of supported GPU
 generations is claimed.
 
-macOS and Linux are not supported: there the app builds only as a stub that exits with a
+Linux support is in progress: the window opens, but recording and most desktop integration are
+not implemented yet. macOS is not supported: there the app builds only as a stub that exits with a
 message.
 
 ## Installation
