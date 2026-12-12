@@ -11,7 +11,7 @@
 //! * capture: `clipper_capture::os::{list_sources, CaptureSession}`; frames come
 //!   from `try_next_frame` after a `CaptureSignal::FrameArrived` wake-up and
 //!   carry timestamps in 100 ns ticks;
-//! * encoder: `clipper_encoder::backends::linux` (H.264 packets on the
+//! * encoder: `clipper_encoder::backends::gstreamer_vaapi` (H.264 packets on the
 //!   `clipper-replay` timeline, MP4 for manual recordings);
 //! * audio: `crate::recording_audio::RecordingAudio` on `clipper_audio::os`,
 //!   which feeds mixed samples to an `AudioSink`; the Linux encoder implements
