@@ -28,4 +28,4 @@ pub mod notification_sound;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{audio, exact, thumbnail, trim};
+pub use linux::{audio, exact, notification_sound, player, thumbnail, trim};

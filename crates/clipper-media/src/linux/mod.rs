@@ -1,8 +1,13 @@
-//! Linux backend: GStreamer (VA-API hardware H.264) plus the pure-Rust MP4
-//! pieces of `clipper-replay`. Mirrors the public API of the Windows modules.
+//! Linux media backends (GStreamer). Each file mirrors the public API of the
+//! Windows Media Foundation module of the same name; `lib.rs` re-exports them
+//! at the crate root, so shared code uses `clipper_media::player::Player` etc.
+//! on every OS.
 
 pub mod audio;
+mod audio_preview;
 pub mod exact;
+pub mod notification_sound;
+pub mod player;
 pub mod thumbnail;
 pub mod trim;
 

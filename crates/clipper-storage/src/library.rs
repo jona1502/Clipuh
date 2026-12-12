@@ -5,9 +5,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(not(unix))]
-use std::time::UNIX_EPOCH;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -396,12 +394,12 @@ fn file_id(path: &Path, metadata: &fs::Metadata) -> Option<String> {
     }
 }
 
-/// Device and inode: stable while the file is rewritten or renamed on the
-/// same volume, like the Windows file index.
+/// Device and inode: stable when the file is renamed or rewritten in place,
+/// like the Windows file index.
 #[cfg(unix)]
 fn file_id(_path: &Path, metadata: &fs::Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    Some(format!("unix:{}:{}", metadata.dev(), metadata.ino()))
+    Some(format!("unix:{:x}:{:x}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -430,7 +428,7 @@ fn native_file_id(path: &Path) -> io::Result<Option<String>> {
     )))
 }
 
-#[cfg(not(unix))]
+#[cfg_attr(unix, allow(dead_code))]
 fn fallback_file_id(path: &Path, metadata: &fs::Metadata) -> String {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let canonical = canonical
@@ -450,7 +448,6 @@ fn fallback_file_id(path: &Path, metadata: &fs::Metadata) -> String {
     format!("path:{canonical}:{}:{created}:{modified}", metadata.len())
 }
 
-#[cfg(not(unix))]
 fn time_token(time: SystemTime) -> String {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos().to_string(),

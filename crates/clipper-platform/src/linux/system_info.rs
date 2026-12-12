@@ -1,14 +1,13 @@
 //! Read-only facts about the machine for diagnostic exports: the distribution
 //! and kernel, and the GPU adapters. Nothing here identifies the user.
 //!
-//! `windows_version` keeps the Windows function name because shared code calls
-//! it; on Linux it describes the distribution and kernel.
+//! [`os_version`] describes the distribution and kernel.
 
 use std::fs;
 use std::path::Path;
 
 /// E.g. `CachyOS Linux (kernel 7.3.8-1-cachyos)`.
-pub fn windows_version() -> Option<String> {
+pub fn os_version() -> Option<String> {
     let os_release = fs::read_to_string("/etc/os-release")
         .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
         .ok();
