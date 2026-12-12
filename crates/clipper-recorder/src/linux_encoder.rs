@@ -171,3 +171,75 @@ impl AudioSink for LinuxEncoder {
             .map_err(|error| error.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_hardware_encoder_is_explained() {
+        let failure = encoder_failure(&EncoderError::NoHardwareEncoder);
+        assert_eq!(failure.kind, FailureKind::Configuration);
+        assert!(
+            failure
+                .message()
+                .starts_with("no hardware H.264 encoder is available"),
+            "{}",
+            failure.message()
+        );
+    }
+
+    #[test]
+    fn pipeline_errors_are_encoder_failures_and_bad_settings_are_not() {
+        let broken = encoder_failure(&EncoderError::Gstreamer("pipeline error".into()));
+        assert_eq!(broken.kind, FailureKind::EncoderFailure);
+        assert_eq!(broken.message(), "the hardware video encoder failed");
+        let unsupported = encoder_failure(&EncoderError::UnsupportedFormat("8192x8192@60".into()));
+        assert_eq!(unsupported.kind, FailureKind::Configuration);
+        assert!(unsupported.message().contains("8192x8192@60"));
+        assert_eq!(
+            aac_failure(&AacError::NoEncoder).kind,
+            FailureKind::Configuration
+        );
+    }
+
+    /// The session layout is the video track plus one AAC track per label, in
+    /// order, and audio is rejected for a video-only encoder.
+    #[test]
+    fn the_layout_lists_video_then_the_labelled_audio_tracks() {
+        use clipper_core::recording::QualityProfile;
+        use clipper_replay::CodecConfig;
+        let config = EncoderConfig {
+            input_width: 640,
+            input_height: 360,
+            output_width: 640,
+            output_height: 360,
+            fps: 30,
+            bitrate_mbps: 4,
+            profile: QualityProfile::Balanced,
+        };
+        let labels = vec!["Mix".to_owned(), "Game".to_owned()];
+        let Ok(mut encoder) = LinuxEncoder::create(&config, &labels) else {
+            eprintln!("no hardware encoder here; skipped");
+            return;
+        };
+        let tracks = &encoder.layout().tracks;
+        assert_eq!(tracks.len(), 3);
+        assert!(matches!(tracks[0].codec, CodecConfig::H264 { .. }));
+        assert_eq!(tracks[1].label, "Mix");
+        assert_eq!(tracks[2].label, "Game");
+        assert!(matches!(
+            &tracks[2].codec,
+            CodecConfig::Aac {
+                sample_rate: 48_000,
+                channels: 2,
+                ..
+            }
+        ));
+        assert!(encoder.submit_audio(0, &[0.0; 960], 0).is_ok());
+        assert!(encoder.submit_audio(2, &[0.0; 960], 0).is_err());
+        let mut video_only = LinuxEncoder::create(&config, &[]).unwrap();
+        assert_eq!(video_only.layout().tracks.len(), 1);
+        assert!(video_only.submit_audio(0, &[0.0; 960], 0).is_err());
+    }
+}
