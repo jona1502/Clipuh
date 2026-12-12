@@ -1027,15 +1027,17 @@ dependencies = [
 name = "clipper-platform"
 version = "0.2.0-rc.1"
 dependencies = [
+ "ashpd",
  "async-channel 2.5.0",
+ "async-io",
  "clipper-core",
- "ksni",
+ "futures-util",
  "log",
- "notify",
- "rustix 1.1.6",
+ "serde_json",
  "windows 0.61.3",
  "windows-core 0.61.2",
- "zbus 5.19.0",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
@@ -7632,37 +7634,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
-name = "x11"
-version = "2.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502da5464ccd04011667b11c435cb992822c2c0dbde1770c988480d312a0db2e"
-dependencies = [
- "libc",
- "pkg-config",
-]
-
-[[package]]
-name = "x11-clipboard"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662d74b3d77e396b8e5beb00b9cad6a9eccf40b2ef68cc858784b14c41d535a3"
-dependencies = [
- "libc",
- "x11rb",
-]
-
-[[package]]
 name = "x11rb"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
 dependencies = [
- "as-raw-xcb-connection",
  "gethostname",
- "libc",
  "rustix 1.1.6",
  "x11rb-protocol",
- "xcursor",
 ]
 
 [[package]]
