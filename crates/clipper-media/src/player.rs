@@ -29,33 +29,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BSTR, HRESULT, Interface, implement};
 
-/// One decoded preview frame: BGRA8, alpha 255, tightly packed rows.
-#[derive(Debug)]
-pub struct PlayerFrame {
-    pub width: u32,
-    pub height: u32,
-    pub bgra: Vec<u8>,
-    pub position: Duration,
-}
-
-#[derive(Clone, Debug)]
-pub enum PlayerEvent {
-    /// Metadata ready. width/height are the source video size.
-    Loaded {
-        duration: Duration,
-        width: u32,
-        height: u32,
-        has_audio: bool,
-    },
-    Frame(Arc<PlayerFrame>),
-    /// Playback position, ~every 100 ms while playing and after each seek.
-    Position(Duration),
-    Playing(bool),
-    Ended,
-    Error(String),
-    /// Nonfatal output-device or multitrack decode failure; video keeps playing.
-    AudioError(String),
-}
+pub use crate::model::{PlayerEvent, PlayerFrame};
 
 enum Cmd {
     Play,

@@ -16,57 +16,11 @@ use windows::core::{GUID, PCWSTR};
 
 const MIN_LEN: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct MediaInfo {
-    pub duration: Duration,
-    pub width: u32,
-    pub height: u32,
-    pub audio_tracks: usize,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrimOutcome {
-    pub path: PathBuf,
-    /// Actual start in the source (keyframe at or before the request).
-    pub start: Duration,
-    pub duration: Duration,
-}
-
-#[derive(Debug)]
-pub enum TrimError {
-    SourceMissing,
-    InvalidRange,
-    /// Destination equals source or already exists.
-    DestinationExists,
-    Cancelled,
-    Media(String),
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for TrimError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SourceMissing => f.write_str("the clip file could not be found"),
-            Self::InvalidRange => f.write_str("the selected range is not valid"),
-            Self::DestinationExists => f.write_str("a file with that name already exists"),
-            Self::Cancelled => f.write_str("the export was cancelled"),
-            Self::Media(detail) => write!(f, "the clip could not be processed: {detail}"),
-            Self::Io(error) => write!(f, "file error: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for TrimError {}
+pub use crate::model::{MediaInfo, TrimError, TrimOutcome, export_path};
 
 impl From<windows::core::Error> for TrimError {
     fn from(error: windows::core::Error) -> Self {
         Self::Media(error.to_string())
-    }
-}
-
-impl From<std::io::Error> for TrimError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
     }
 }
 
@@ -143,24 +97,6 @@ pub fn probe(path: &Path) -> Result<MediaInfo, TrimError> {
         height,
         audio_tracks,
     })
-}
-
-/// `<stem> (trim 00m12s-00m45s).mp4` next to the source; adds ` 2`, ` 3`, ...
-/// until the path doesn't exist. Never returns `source`.
-pub fn export_path(source: &Path, start: Duration, end: Duration) -> PathBuf {
-    let stem = source
-        .file_stem()
-        .map_or_else(|| "clip".into(), |s| s.to_string_lossy());
-    let mmss = |d: Duration| format!("{:02}m{:02}s", d.as_secs() / 60, d.as_secs() % 60);
-    let base = format!("{stem} (trim {}-{})", mmss(start), mmss(end));
-    let dir = source.parent().unwrap_or(Path::new(""));
-    let mut candidate = dir.join(format!("{base}.mp4"));
-    let mut n = 2;
-    while candidate == source || candidate.exists() {
-        candidate = dir.join(format!("{base} {n}.mp4"));
-        n += 1;
-    }
-    candidate
 }
 
 /// Copies `[start, end)` of `source` into `destination` without re-encoding.
