@@ -15,23 +15,15 @@ use clipper_platform::windows::ComApartment;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::GUID;
 
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const CHANNELS: u16 = 2;
-pub const MAX_FRAMES: usize = 8192;
-pub const MAX_BUCKETS: usize = 16_384;
+pub use crate::model::{
+    CHANNELS, MAX_BUCKETS, MAX_FRAMES, PcmChunk, SAMPLE_RATE, TrackWaveform, WaveformBucket,
+    WaveformSet,
+};
+
 const MAX_TRACKS: usize = 32;
 const CACHE_FILES: usize = 4;
 const MAX_PCM_BYTES: usize = SAMPLE_RATE as usize * 8;
 const CANCELLED: &str = "audio operation cancelled";
-
-/// Stereo, interleaved 48 kHz float samples in the original source time domain.
-/// Decoded chunks retain their actual stream index. Mixed chunks use u32::MAX.
-#[derive(Debug)]
-pub struct PcmChunk {
-    pub stream_index: u32,
-    pub timestamp: Duration,
-    pub samples: Vec<f32>,
-}
 
 fn duration(reader: &IMFSourceReader) -> Result<Duration, String> {
     // SAFETY: reader is live; PROPVARIANT owns the returned value.
@@ -609,22 +601,6 @@ impl MixDecoder {
         self.cursor += frames as u64;
         Ok(Some(chunk))
     }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WaveformBucket {
-    pub peak: f32,
-    pub rms: f32,
-}
-#[derive(Clone, Debug)]
-pub struct TrackWaveform {
-    pub stream_index: u32,
-    pub buckets: Vec<WaveformBucket>,
-}
-#[derive(Clone, Debug)]
-pub struct WaveformSet {
-    pub duration: Duration,
-    pub tracks: Vec<TrackWaveform>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

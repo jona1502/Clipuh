@@ -1,5 +1,11 @@
-//! Clip playback and non-destructive trimming for the editor, built on Media
-//! Foundation (hardware decode, no FFmpeg, no WebView).
+//! Clip playback and non-destructive trimming for the editor. Windows uses
+//! Media Foundation (hardware decode, no FFmpeg, no WebView), Linux GStreamer.
+//!
+//! The module paths (`player`, `thumbnail`, `trim`, `exact`, `audio`,
+//! `notification_sound`) are the same on every OS; the per-OS files mirror each
+//! other's public API.
+
+mod model;
 
 #[cfg(windows)]
 pub mod player;
@@ -18,3 +24,8 @@ mod audio_preview;
 
 #[cfg(windows)]
 pub mod notification_sound;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{audio, exact, notification_sound, player, thumbnail, trim};
