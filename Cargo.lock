@@ -962,6 +962,9 @@ dependencies = [
  "clipper-core",
  "clipper-platform",
  "clipper-replay",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
  "windows 0.61.3",
  "windows-core 0.61.2",
 ]
