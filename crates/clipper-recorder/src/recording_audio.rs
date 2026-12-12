@@ -2259,6 +2259,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn a_remainder_on_a_missing_device_fails_a_strict_start() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![
@@ -2436,6 +2440,10 @@ mod tests {
     /// A replay starts without the microphone and waits for it: the track
     /// and its slot stay, audio arrives once the device appears.
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn tolerant_start_waits_for_a_missing_microphone() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2456,6 +2464,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn strict_start_fails_for_a_missing_microphone() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2523,6 +2535,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn unavailable_explicit_devices_fail_before_recording_starts() {
         let (wake, _) = std::sync::mpsc::sync_channel(1);
         let sources = options(vec![source(
@@ -2687,6 +2703,10 @@ mod tests {
     /// Start empty; add A; add B; remove A; add C; toggle separate tracks off
     /// and on: slots, timeline and capture stay correct, nothing restarts.
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn a_replay_follows_live_changes_without_restarting_capture() {
         let defaults = DefaultDevices::default();
         let mut audio = start_replay(&replay_options(Vec::new(), true));
@@ -2755,6 +2775,10 @@ mod tests {
     /// isolated tracks) and follows the toggle; gains and gates survive every
     /// change.
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn replay_states_gains_and_gates_follow_each_change() {
         let defaults = DefaultDevices::default();
         let mut quiet = ghost_mic(1);
@@ -2891,6 +2915,10 @@ mod tests {
     /// shifted time; a start of the video timeline later than the session
     /// start (`start_at`) does not move a change made before it.
     #[test]
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "needs a running PipeWire daemon; run with `cargo test -- --ignored`"
+    )]
     fn ownership_times_stay_session_time_across_a_stall_and_a_late_video_start() {
         let defaults = DefaultDevices::default();
         // A source added before the video starts (mixer position 0).
