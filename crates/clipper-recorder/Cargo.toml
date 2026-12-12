@@ -11,11 +11,11 @@ clipper-audio.workspace = true
 clipper-replay.workspace = true
 async-channel.workspace = true
 log = "0.4"
-
-[target.'cfg(windows)'.dependencies]
 clipper-platform.workspace = true
 clipper-capture.workspace = true
 clipper-encoder.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",

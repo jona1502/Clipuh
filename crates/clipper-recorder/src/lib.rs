@@ -11,12 +11,14 @@
 #[cfg(test)]
 mod av_sync_tests;
 mod logic;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod recording_audio;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod track_log;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use recording_audio::planned_audio_tracks;
+#[cfg(target_os = "linux")]
+mod linux_worker;
 #[cfg(windows)]
 mod replay_session;
 #[cfg(windows)]
@@ -25,7 +27,7 @@ mod windows_worker;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use clipper_core::recording::{REPLAY_NOT_RUNNING, RecorderCommand};
 use clipper_core::recording::{RecorderEndpoint, RecorderEvent, RecorderHandle, recorder_channels};
 
@@ -122,7 +124,13 @@ fn run(endpoint: &RecorderEndpoint) {
     windows_worker::run(endpoint);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn run(endpoint: &RecorderEndpoint) {
+    linux_worker::run(endpoint);
+}
+
+/// Other operating systems have no recorder: it answers like an idle one.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run(endpoint: &RecorderEndpoint) {
     while let Ok(command) = endpoint.commands.recv() {
         if command == RecorderCommand::Shutdown {
