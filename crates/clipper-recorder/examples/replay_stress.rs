@@ -125,6 +125,7 @@ mod stress {
                 bitrate_mbps: 16,
                 profile: QualityProfile::Balanced,
                 output_directory: output,
+                capture_token: None,
             },
             duration,
             memory_limit_bytes: 32 << 20,

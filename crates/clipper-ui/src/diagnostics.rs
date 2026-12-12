@@ -104,6 +104,10 @@ pub(crate) fn log_event(event: &RecorderEvent) {
         }
         RecorderEvent::ReplayStatus(status) => log_replay_status(status),
         RecorderEvent::GameDetected { name } => log::info!("clipping a game: {name}"),
+        // The token itself is a credential for the screen share: never logged.
+        RecorderEvent::CaptureTokenChanged(token) => {
+            log::debug!("capture permission token: {}", token.is_some())
+        }
         RecorderEvent::Stopped => log::warn!("recorder stopped"),
         RecorderEvent::AudioLevels(_)
         | RecorderEvent::AudioTestStarted

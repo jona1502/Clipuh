@@ -394,6 +394,8 @@ impl RecordingState {
             RecorderEvent::ReplaySaving | RecorderEvent::ReplaySaveFailed { .. } => {}
             // The notice is a toast, see `ClipperWindow::new`.
             RecorderEvent::GameDetected { .. } => {}
+            // Stored by `ClipperWindow::new` in the settings.
+            RecorderEvent::CaptureTokenChanged(_) => {}
             RecorderEvent::ReplaySaved { path, duration } => {
                 self.saved_clips.retain(|clip| clip.path != path);
                 self.saved_clips.insert(0, SavedClip { path, duration });
