@@ -8,8 +8,20 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+## [0.2.0-rc.2] - 2026-12-12
+
 ### Added
 
+- Linux (x86_64, Wayland and X11): a first build of clipuh, released as
+  `clipuh-vX.Y.Z-linux-x86_64.tar.gz` (see `README-LINUX.md` inside). Instant Replay and
+  manual recording capture the screen through the desktop's screen-share dialog
+  (xdg-desktop-portal + PipeWire); the choice is remembered so the dialog does not return
+  on every start. Video is encoded only on the GPU (VA-API H.264, e.g. AMD radeonsi);
+  without a hardware encoder recording reports an error instead of falling back to the
+  CPU. Audio is AAC. Playback, thumbnails, trimming and frame-exact export use GStreamer.
+  Tray icon, notifications, autostart and the save-replay hotkey work through the desktop
+  portals (on Hyprland: `bind = SUPER, F9, global, dev.clipuh.Clipuh:save-replay`).
+  Updates are not offered on Linux yet. This build is experimental.
 - New optional setting "Only record while a game is in the foreground" (Settings >
   Replay, off by default). While no game is in front, Instant Replay stops encoding
   video and audio, so the GPU video encoder goes idle on the desktop. It waits
@@ -165,7 +177,8 @@ release workflow existed.
 - Opening files and folders no longer blocks the UI. (#48)
 - Timeline scrolling, audio track order and the initial window size. (#52)
 
-[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.1...HEAD
+[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.2...HEAD
+[0.2.0-rc.2]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.1...v0.2.0-rc.2
 [0.2.0-rc.1]: https://github.com/jona1502/Clipuh/compare/v0.1.1...v0.2.0-rc.1
 [0.1.1]: https://github.com/jona1502/Clipuh/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/jona1502/Clipuh/releases/tag/v0.1.0
