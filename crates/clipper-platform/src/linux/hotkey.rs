@@ -41,24 +41,7 @@ pub const APP_ID: &str = "dev.clipuh.Clipuh";
 const SHORTCUT_ID: &str = "save-replay";
 const SHORTCUT_DESCRIPTION: &str = "Save the instant replay";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RegisterError {
-    InUse,
-    Failed(String),
-    Stopped,
-}
-
-impl fmt::Display for RegisterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InUse => f.write_str("Another app already uses this shortcut."),
-            Self::Failed(m) => f.write_str(m),
-            Self::Stopped => f.write_str("The hotkey service is not running."),
-        }
-    }
-}
-
-impl std::error::Error for RegisterError {}
+pub use crate::hotkey_error::RegisterError;
 
 type Reply = async_channel::Sender<Result<(), RegisterError>>;
 type Request = (Option<Hotkey>, Reply);

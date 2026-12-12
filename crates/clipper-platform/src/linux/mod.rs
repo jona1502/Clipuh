@@ -1,5 +1,11 @@
-//! Linux platform implementation (work in progress, see the sibling modules).
+//! Linux platform primitives. Mirrors the public API of the [`windows`]
+//! module for everything shared code uses (see the crate docs); each file here
+//! is one backend and is replaced independently.
+//!
+//! [`windows`]: crate::windows
 
+pub mod dialog;
+pub mod disk;
 pub mod foreground;
 pub mod hotkey;
 pub mod notify;
