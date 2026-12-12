@@ -1043,12 +1043,16 @@ impl PacketEncoder {
         let frame = sample
             .buffer()
             .ok_or_else(|| gst_error("sample without a buffer"))?;
-        if let Some(caps) = sample.caps()
-            && *caps != *self.caps
-        {
-            let caps = caps.to_owned();
-            self.gst.src.set_caps(Some(&caps));
-            self.caps = caps;
+        if let Some(caps) = sample.caps() {
+            // The pipeline runs at the configured rate, whatever the source
+            // calls its own (a screen cast says 0/1, "variable"; a test
+            // source its own rate): `vapostproc` cannot change the rate and
+            // the encoder's caps filter names it.
+            let caps = with_framerate(caps, self.fps());
+            if caps != self.caps {
+                self.gst.src.set_caps(Some(&caps));
+                self.caps = caps;
+            }
         }
         // A shallow copy shares the memory; the caller's buffer keeps its
         // own timestamps.
@@ -1124,6 +1128,15 @@ impl PacketEncoder {
         out.extend(self.ready.drain(..));
         Ok(())
     }
+}
+
+/// `caps` with `framerate` set to `fps/1` (every structure).
+fn with_framerate(caps: &gst::CapsRef, fps: u32) -> gst::Caps {
+    let mut caps = caps.to_owned();
+    for structure in caps.make_mut().iter_mut() {
+        structure.set("framerate", gst::Fraction::new(fps as i32, 1));
+    }
+    caps
 }
 
 /// A `gst::Sample` of tightly packed BGRA bytes.

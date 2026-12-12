@@ -17,12 +17,22 @@ mod recording_audio;
 mod track_log;
 #[cfg(any(windows, target_os = "linux"))]
 pub use recording_audio::planned_audio_tracks;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_e2e_tests;
+#[cfg(target_os = "linux")]
+mod linux_encoder;
+#[cfg(target_os = "linux")]
+mod linux_session;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_test_source;
 #[cfg(target_os = "linux")]
 mod linux_worker;
 #[cfg(windows)]
 mod replay_session;
 #[cfg(windows)]
 mod windows_worker;
+#[cfg(any(windows, target_os = "linux"))]
+mod worker_common;
 
 use std::thread::JoinHandle;
 use std::time::Duration;

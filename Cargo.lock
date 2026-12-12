@@ -1051,6 +1051,8 @@ dependencies = [
  "clipper-encoder",
  "clipper-platform",
  "clipper-replay",
+ "gstreamer",
+ "gstreamer-app",
  "log",
  "windows 0.61.3",
 ]
