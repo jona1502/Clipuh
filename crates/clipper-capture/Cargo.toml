@@ -7,9 +7,9 @@ publish.workspace = true
 
 [dependencies]
 clipper-core.workspace = true
+clipper-platform.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-clipper-platform.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Graphics",

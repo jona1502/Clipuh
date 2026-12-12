@@ -80,14 +80,7 @@ impl From<WinError> for CaptureError {
     }
 }
 
-/// Notifications raised on a WGC worker thread. Handlers must not block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureSignal {
-    FrameArrived,
-    SourceClosed,
-}
-
-pub type SignalHandler = Box<dyn Fn(CaptureSignal) + Send + Sync + 'static>;
+pub use crate::{CaptureSignal, SignalHandler};
 
 fn hwnd_from_id(id: u64) -> HWND {
     HWND(id as usize as *mut c_void)

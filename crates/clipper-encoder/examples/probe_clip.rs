@@ -6,6 +6,7 @@
 //! Usage: cargo run -p clipper-encoder --example probe_clip -- <clip.mp4>
 /// Statistics over the timestamps of successive decoded samples (100 ns).
 #[derive(Debug, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct IntervalStats {
     min: i64,
     max: i64,
@@ -16,6 +17,7 @@ struct IntervalStats {
     rate: f64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn interval_stats(times: &[i64], durations_sum: i64) -> Option<IntervalStats> {
     if times.len() < 2 {
         return None;
