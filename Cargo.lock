@@ -1011,6 +1011,7 @@ name = "clipper-media"
 version = "0.2.0-rc.1"
 dependencies = [
  "async-channel 2.5.0",
+ "clipper-core",
  "clipper-editor",
  "clipper-encoder",
  "clipper-platform",
