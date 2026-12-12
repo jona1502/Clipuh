@@ -488,7 +488,24 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
 
 #[cfg(not(windows))]
 fn open_lock(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    // Windows keeps live sessions safe with a share-0 handle; elsewhere an
+    // exclusive advisory lock does the same job for `remove_stale_session`.
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::Error(error) => error,
+        std::fs::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock.into(),
+    })?;
+    Ok(file)
+}
+
+/// True when no live process holds the session lock (non-Windows: the
+/// advisory lock taken in `open_lock`).
+#[cfg(not(windows))]
+fn lock_is_free(path: &Path) -> bool {
+    match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file.try_lock_shared().is_ok(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// True for symlinks and (on Windows) any reparse point such as junctions.
@@ -551,6 +568,11 @@ fn remove_stale_session(dir: &Path, dir_meta: &fs::Metadata) -> bool {
     match fs::symlink_metadata(&lock) {
         Ok(m) if m.is_file() && !is_link(&m) => {
             // Windows: fails while a live owner holds the share-0 handle.
+            // Elsewhere removal always works, so check the advisory lock.
+            #[cfg(not(windows))]
+            if !lock_is_free(&lock) {
+                return false;
+            }
             if fs::remove_file(&lock).is_err() {
                 return false;
             }
@@ -599,8 +621,18 @@ pub fn available_space(path: &Path) -> Option<u64> {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
-        None
+        // The path itself may not exist yet: use the nearest existing ancestor.
+        path.ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .find_map(|p| {
+                let stat = rustix::fs::statvfs(p).ok()?;
+                let block = if stat.f_frsize != 0 {
+                    stat.f_frsize
+                } else {
+                    stat.f_bsize
+                };
+                Some(stat.f_bavail.saturating_mul(block))
+            })
     }
 }
 
@@ -837,9 +869,23 @@ mod tests {
         fs::remove_dir(&blocker).unwrap();
     }
 
-    #[cfg(windows)]
+    #[cfg(not(windows))]
     #[test]
-    fn available_space_known_on_windows() {
+    fn locked_session_is_not_stale() {
+        let root = TempRoot::new();
+        let dir = root.0.join("session-1-0");
+        fs::create_dir_all(&dir).unwrap();
+        let lock = open_lock(&dir.join(LOCK_NAME)).unwrap();
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        assert!(!remove_stale_session(&dir, &meta));
+        assert!(dir.join(LOCK_NAME).exists());
+        drop(lock);
+        assert!(remove_stale_session(&dir, &meta));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn available_space_known() {
         let root = TempRoot::new();
         assert!(available_space(&std::env::temp_dir()).is_some());
         assert!(available_space(&root.0.join("not").join("there")).is_some());
