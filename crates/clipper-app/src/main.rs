@@ -257,6 +257,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             WindowOptions {
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(1080.), px(640.))),
+                app_id: Some("dev.clipuh.Clipuh".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("clipuh".into()),
                     ..Default::default()

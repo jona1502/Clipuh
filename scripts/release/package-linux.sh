@@ -35,7 +35,7 @@ mkdir -p "$pkg"
 
 install -m755 "$exe" "$pkg/clipuh"
 install -m755 "$root/packaging/linux/install.sh" "$pkg/install.sh"
-install -m644 "$root/packaging/linux/clipuh.desktop" "$pkg/clipuh.desktop"
+install -m644 "$root/packaging/linux/dev.clipuh.Clipuh.desktop" "$pkg/dev.clipuh.Clipuh.desktop"
 install -m644 "$root/packaging/linux/README-LINUX.md" "$pkg/README-LINUX.md"
 install -m644 "$root/THIRD_PARTY_NOTICES.md" "$pkg/THIRD_PARTY_NOTICES.md"
 for s in "${sizes[@]}"; do
@@ -43,7 +43,7 @@ for s in "${sizes[@]}"; do
 done
 
 expected="$(
-  { printf '%s\n' clipuh install.sh clipuh.desktop README-LINUX.md THIRD_PARTY_NOTICES.md
+  { printf '%s\n' clipuh install.sh dev.clipuh.Clipuh.desktop README-LINUX.md THIRD_PARTY_NOTICES.md
     for s in "${sizes[@]}"; do echo "icons/hicolor/${s}x${s}/apps/clipuh.png"; done
   } | sed "s|^|$name/|" | sort)"
 

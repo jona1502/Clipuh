@@ -238,14 +238,14 @@ Assets (published next to the Windows files; checksum format identical):
 
 | File | Contents |
 | --- | --- |
-| `clipuh-vX.Y.Z-linux-x86_64.tar.gz` | `clipuh`, `install.sh`, `clipuh.desktop`, `icons/hicolor/<size>/apps/clipuh.png` (16 to 512), `THIRD_PARTY_NOTICES.md`, `README-LINUX.md` |
+| `clipuh-vX.Y.Z-linux-x86_64.tar.gz` | `clipuh`, `install.sh`, `dev.clipuh.Clipuh.desktop`, `icons/hicolor/<size>/apps/clipuh.png` (16 to 512), `THIRD_PARTY_NOTICES.md`, `README-LINUX.md` |
 | `clipuh-vX.Y.Z-linux-x86_64.tar.gz.sha256` | `<sha256>  clipuh-vX.Y.Z-linux-x86_64.tar.gz` (`sha256sum -c` format) |
 
 - **Build:** `Build Linux x86_64` runs on `ubuntu-24.04` (so the binary needs glibc 2.39 or
   newer), installs the -dev packages with
   [`scripts/release/install-linux-deps.sh`](../scripts/release/install-linux-deps.sh)
-  (GStreamer base/bad, PipeWire, D-Bus, libclang, plus GPUI's Wayland/X11/xkbcommon/Vulkan/
-  fontconfig/OpenSSL packages; CI's Linux Clippy and test jobs use the same script) and runs
+  (GStreamer and its base plugins, PipeWire/SPA, libclang for bindgen, plus GPUI's
+  Wayland/xkbcommon/xcb/fontconfig/freetype packages; x11rb, zbus and ashpd are pure Rust; CI's Linux Clippy and test jobs use the same script) and runs
   `cargo build --release --locked -p clipper-app --bin clipuh`.
 - **Packaging:** [`scripts/release/package-linux.sh`](../scripts/release/package-linux.sh)
   `VERSION [OUTDIR]` checks that the binary is an x86-64 ELF, assembles the archive from
@@ -254,9 +254,11 @@ Assets (published next to the Windows files; checksum format identical):
   checksum. The archive is reproducible (sorted, fixed owner and mtime).
 - **Install:** `install.sh` copies into `~/.local/bin`, `~/.local/share/applications` and
   `~/.local/share/icons/hicolor` (`PREFIX=...` to change, `--uninstall` to remove). The
-  workflow tests it in a temporary `HOME`.
+  workflow tests it in a temporary `HOME`. The desktop file is named `dev.clipuh.Clipuh.desktop`
+  because that is the app id of the window (Wayland app_id / X11 class) and of the
+  GlobalShortcuts portal registration, which needs an installed desktop file of that name.
 - **Runtime dependencies** are not bundled: GStreamer 1.24+ (base, good, bad with the VA plugin
-  for `vah264enc`, `gstreamer1.0-pipewire`), PipeWire, `xdg-desktop-portal` with a desktop
+  for `vah264enc`, `gstreamer1.0-pipewire`, an AAC encoder such as gst-libav), PipeWire, `xdg-desktop-portal` with a desktop
   backend, a VA-API driver, Vulkan drivers. The list for each distribution is in
   `README-LINUX.md`. An AppImage is not built: it could not bundle the host's GPU drivers and
   GStreamer plugins reliably, so the tar.gz is the only Linux asset for now.

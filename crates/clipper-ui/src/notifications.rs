@@ -183,6 +183,7 @@ fn open_toast(
             origin,
             size(px(TOAST_W), px(TOAST_H)),
         ))),
+        app_id: Some("dev.clipuh.Clipuh".into()),
         titlebar: None,
         focus: false,
         show: false,
