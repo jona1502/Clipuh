@@ -6,7 +6,8 @@
 #
 # Needs cargo-about (version below). Runs offline from the crate sources that
 # `cargo fetch` downloads, so the result depends only on Cargo.lock, about.toml
-# and the template. Fails when a crate's license is missing, unreadable, or not
+# and the template. The targets (Windows x64 and Linux x86_64) are set in
+# about.toml; `cargo fetch` downloads the sources for both. Fails when a crate's license is missing, unreadable, or not
 # in the accepted list in about.toml.
 set -euo pipefail
 
