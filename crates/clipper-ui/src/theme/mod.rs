@@ -51,7 +51,15 @@ impl Theme {
 /// resolved theme actually changed, e.g. a System-mode OS switch that keeps
 /// the same brightness costs nothing.
 pub fn apply(settings: &AppearanceSettings, cx: &mut App) {
-    let theme = Theme::new(settings, cx.window_appearance());
+    apply_for(settings, cx.window_appearance(), cx);
+}
+
+/// [`apply`] for an appearance the caller already knows. Inside an appearance
+/// observer use `window.appearance()`: `App::window_appearance` asks the
+/// platform, and GPUI's Wayland client is still borrowed while it reports the
+/// change (it panics with "RefCell already borrowed").
+pub fn apply_for(settings: &AppearanceSettings, appearance: WindowAppearance, cx: &mut App) {
+    let theme = Theme::new(settings, appearance);
     if cx.try_global::<Theme>() != Some(&theme) {
         cx.set_global(theme);
         cx.refresh_windows();

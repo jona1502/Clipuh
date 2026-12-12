@@ -18,9 +18,6 @@ clipper-diagnostics.workspace = true
 clipper-storage.workspace = true
 clipper-core.workspace = true
 clipper-recorder.workspace = true
-
-
-[target.'cfg(windows)'.dependencies]
 async-channel.workspace = true
 clipper-platform.workspace = true
 clipper-update.workspace = true

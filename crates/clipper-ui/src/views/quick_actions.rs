@@ -9,10 +9,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use clipper_core::recording::RecorderCommand;
-use clipper_platform::windows::tray::{
+use clipper_platform::os::tray::{
     self, Balloon, BalloonKind, TrayCommand, TrayHandle, TrayMenuState, TrayReplay,
 };
-use clipper_platform::windows::{notify, shell};
+use clipper_platform::os::{notify, shell};
 use gpui::prelude::*;
 use gpui::{Context, Div, Task, Window, div, px};
 

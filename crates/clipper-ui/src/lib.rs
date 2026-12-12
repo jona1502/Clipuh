@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 #![forbid(unsafe_code)]
 
 mod components;

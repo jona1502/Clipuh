@@ -8,7 +8,7 @@ use crate::{
     recent_clips::{RecentClip, RecentClips, relative_time, size_label},
     theme::{ActiveTheme, Theme},
 };
-use clipper_platform::windows::{shell, watch::DirectoryWatch};
+use clipper_platform::os::{shell, watch::DirectoryWatch};
 use clipper_storage::{
     config::{LibrarySettings, LibrarySort, LibraryView},
     library::{self, Clip, Selection},
@@ -241,7 +241,7 @@ impl ClipLibrary {
         let tx = self.watch_tx.clone();
         self.watcher = None;
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { clipper_platform::windows::watch::watch(&directory, tx) }).await;
+            let result = cx.background_spawn(async move { clipper_platform::os::watch::watch(&directory, tx) }).await;
             this.update_in(cx, |this, _, cx| {
                 if this.directory != expected { return; }
                 match result {

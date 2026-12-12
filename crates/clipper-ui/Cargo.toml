@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
 async-channel.workspace = true
 clipper-editor = { path = "../clipper-editor" }
 clipper-core.workspace = true

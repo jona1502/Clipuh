@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use clipper_core::hotkey::{Hotkey, HotkeyError, Key, Modifiers};
-use clipper_platform::windows::hotkey::RegisterError;
-use clipper_platform::windows::{shell, startup};
+use clipper_platform::os::hotkey::RegisterError;
+use clipper_platform::os::{shell, startup};
 use clipper_storage::{
     ACCENT_PRESETS, AppearanceSettings, DEFAULT_ACCENT, NOTIFICATION_DURATION_SECONDS,
     NotificationSettings, Theme as ThemeMode, UiDensity, config_path,
@@ -2603,6 +2603,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "TODO(linux): needs the Linux volume space backend"
+    )]
     fn clip_directory_must_be_absolute_and_writable() {
         assert!(prepare_clip_directory(Path::new("relative/clips")).is_err());
         let dir = std::env::temp_dir().join(format!("clipuh-settings-test-{}", std::process::id()));
@@ -2614,6 +2618,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "TODO(linux): needs the Linux volume space backend"
+    )]
     fn clip_directory_accepts_spaces_and_unicode() {
         let dir = std::env::temp_dir().join(format!(
             "clipuh settings Ünïcode 片段 {}",
@@ -2631,10 +2639,10 @@ mod tests {
         let error = prepare_clip_directory(&file).unwrap_err();
         assert!(error.contains("Cannot"), "{error}");
         let _ = std::fs::remove_file(&file);
-        // A drive letter with no volume behind it.
+        // A drive letter with no volume behind it (Windows only).
         let missing = ('D'..='Z')
             .map(|letter| PathBuf::from(format!("{letter}:\\")))
-            .find(|root| !root.exists());
+            .find(|root| cfg!(windows) && !root.exists());
         if let Some(root) = missing {
             let error = prepare_clip_directory(&root.join("Clips")).unwrap_err();
             assert!(error.contains("Cannot create"), "{error}");
