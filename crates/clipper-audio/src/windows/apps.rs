@@ -16,14 +16,7 @@ use super::devices::{create_enumerator, take_pwstr};
 use super::stream::{ComGuard, map_os_error};
 use crate::types::AudioError;
 
-/// An application with an audio session on an active render endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioApplication {
-    pub executable: String,
-    /// Session display name, or the executable without `.exe`.
-    pub name: String,
-    pub playing: bool,
-}
+pub use crate::types::AudioApplication;
 
 fn executable_of_pid(pid: u32) -> Option<String> {
     // SAFETY: plain OpenProcess; the handle is closed below on every path.
