@@ -208,6 +208,7 @@ mod smoke {
                         bitrate_mbps: 16,
                         profile,
                         output_directory: output.clone(),
+                        capture_token: None,
                     },
                     duration,
                     memory_limit_bytes: memory,
