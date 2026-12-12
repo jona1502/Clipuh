@@ -3,16 +3,29 @@
 // TODO(linux): xdg-open / org.freedesktop.portal.OpenURI, FileManager1 on
 // D-Bus, org.freedesktop.portal.Trash.
 
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
+fn not_found(path: &Path) -> Error {
+    Error::new(
+        ErrorKind::NotFound,
+        format!("{} does not exist", path.display()),
+    )
+}
+
 /// Opens `path` (file or folder) with its default handler.
-pub fn open_path(_path: &Path) -> Result<()> {
+pub fn open_path(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(not_found(path));
+    }
     Err(super::unsupported("opening files"))
 }
 
 /// Shows `path` selected in the file manager.
-pub fn reveal_in_folder(_path: &Path) -> Result<()> {
+pub fn reveal_in_folder(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(not_found(path));
+    }
     Err(super::unsupported("revealing files"))
 }
 

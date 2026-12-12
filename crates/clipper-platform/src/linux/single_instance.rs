@@ -35,6 +35,18 @@ pub fn request_quit(_name: &str) -> Result<bool> {
     Ok(false)
 }
 
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // The real backend releases the name here.
+    }
+}
+
+impl Drop for ActivationListener {
+    fn drop(&mut self) {
+        // The real backend stops its listener thread here.
+    }
+}
+
 impl InstanceLock {
     /// Sends `()` on `activated` for every activation request and on `quit` for
     /// every [`request_quit`].

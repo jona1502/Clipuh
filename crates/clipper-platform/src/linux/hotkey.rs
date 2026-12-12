@@ -27,6 +27,13 @@ impl GlobalHotkey {
     }
 }
 
+impl Drop for GlobalHotkey {
+    fn drop(&mut self) {
+        // The real backend releases the shortcut here (shared code drops it
+        // explicitly at shutdown).
+    }
+}
+
 impl HotkeyHandle {
     /// Replaces the registered hotkey (None unregisters). The new one is
     /// registered before the old is released, so failure keeps the old one.
