@@ -65,6 +65,7 @@ fn main() {
                     bitrate_mbps: 16,
                     profile,
                     output_directory: dir.clone(),
+                    capture_token: None,
                 },
             })
             .expect("send");

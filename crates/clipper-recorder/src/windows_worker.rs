@@ -1357,6 +1357,7 @@ mod tests {
                 bitrate_mbps: 16,
                 profile: QualityProfile::Quality,
                 output_directory: PathBuf::from("clips"),
+                capture_token: None,
             },
             duration: Duration::from_secs(60),
             memory_limit_bytes: 1 << 30,

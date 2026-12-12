@@ -406,6 +406,14 @@ impl ClipperWindow {
                                 this.meters.clear();
                             }
                         }
+                        // Linux: keep the screen-share permission so the portal's
+                        // dialog only shows the first time.
+                        RecorderEvent::CaptureTokenChanged(token) => {
+                            if this.config.capture.linux_restore_token != *token {
+                                this.config.capture.linux_restore_token = token.clone();
+                                this.persist_config(cx);
+                            }
+                        }
                         RecorderEvent::AudioTestStarted => this.audio_testing = true,
                         RecorderEvent::AudioTestFinished { path, error } => {
                             this.audio_testing = false;

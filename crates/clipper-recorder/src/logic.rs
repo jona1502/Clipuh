@@ -919,6 +919,7 @@ mod tests {
                 bitrate_mbps: 16,
                 profile: QualityProfile::Balanced,
                 output_directory: PathBuf::from("out"),
+                capture_token: None,
             },
             duration: Duration::from_secs(30),
             memory_limit_bytes: 64 << 20,

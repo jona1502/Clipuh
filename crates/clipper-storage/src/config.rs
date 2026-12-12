@@ -60,6 +60,28 @@ pub struct AppConfig {
     pub appearance: AppearanceSettings,
     pub library: LibrarySettings,
     pub diagnostics: DiagnosticsSettings,
+    /// Linux screen-share permission; absent from the file on Windows and
+    /// until the portal granted one.
+    #[serde(skip_serializing_if = "CaptureSettings::is_empty")]
+    pub capture: CaptureSettings,
+}
+
+/// Settings of the screen capture backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSettings {
+    /// Linux: restore token of the xdg-desktop-portal ScreenCast session
+    /// (`persist_mode` "until revoked"). With it the compositor's share
+    /// dialog only appears the first time; a rejected token is replaced by
+    /// the one the next dialog grants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_restore_token: Option<String>,
+}
+
+impl CaptureSettings {
+    pub fn is_empty(&self) -> bool {
+        self.linux_restore_token.is_none()
+    }
 }
 
 impl AppConfig {
@@ -208,6 +230,7 @@ impl AppConfig {
             bitrate_mbps: self.video.bitrate_mbps,
             profile: self.recording.quality.into(),
             output_directory,
+            capture_token: self.capture.linux_restore_token.clone(),
         }
     }
 
@@ -2472,6 +2495,30 @@ hotkey = \"F9\"
             AppConfig::load_from(&path).expect("load").replay,
             config.replay
         );
+    }
+
+    #[test]
+    fn capture_token_is_optional_round_trips_and_reaches_the_options() {
+        // Files from before the field (and every Windows file) have no
+        // `[capture]` table and are written back without one.
+        let config = AppConfig::default();
+        assert_eq!(config.capture, CaptureSettings::default());
+        let text = toml::to_string_pretty(&config).expect("serialize");
+        assert!(!text.contains("capture"), "{text}");
+        let legacy: AppConfig = toml::from_str("[replay]\nduration_seconds = 60\n").expect("load");
+        assert_eq!(legacy.capture.linux_restore_token, None);
+
+        let mut config = AppConfig::default();
+        config.capture.linux_restore_token = Some("abc-123".to_owned());
+        let text = toml::to_string_pretty(&config).expect("serialize");
+        assert!(text.contains("[capture]"), "{text}");
+        let loaded: AppConfig = toml::from_str(&text).expect("load");
+        assert_eq!(
+            loaded.capture.linux_restore_token.as_deref(),
+            Some("abc-123")
+        );
+        let options = loaded.recording_options_in(PathBuf::from("out"));
+        assert_eq!(options.capture_token.as_deref(), Some("abc-123"));
     }
 
     #[test]

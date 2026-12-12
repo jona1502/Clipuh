@@ -91,6 +91,10 @@ pub struct RecordingOptions {
     pub bitrate_mbps: u32,
     pub profile: QualityProfile,
     pub output_directory: PathBuf,
+    /// Linux: the screen-share permission the portal handed out on an earlier
+    /// run, so the share dialog only shows the first time (see
+    /// [`RecorderEvent::CaptureTokenChanged`]). Ignored on Windows.
+    pub capture_token: Option<String>,
 }
 
 impl RecordingOptions {
@@ -497,6 +501,11 @@ pub enum RecorderEvent {
     ReplaySaveFailed {
         message: String,
     },
+    /// Linux: the screen-share permission to store for the next start (the
+    /// portal may hand out a new one on every start), or `None` when the
+    /// stored one was rejected and no new one was granted. Pass the stored
+    /// value back in [`RecordingOptions::capture_token`].
+    CaptureTokenChanged(Option<String>),
     /// The worker thread has released all resources and exited.
     Stopped,
 }
