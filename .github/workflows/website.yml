@@ -6,12 +6,9 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/website.yml"
-  push:
-    branches: [main]
-    paths:
-      - "website/**"
-      - ".github/workflows/website.yml"
   workflow_dispatch:
+  # On main this runs as the gate of deploy-website.yml, not on its own.
+  workflow_call:
 
 concurrency:
   group: website-${{ github.ref }}

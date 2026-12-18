@@ -1,0 +1,17 @@
+# Server copy: /home/jona/apps/clipuh/docker-compose.yml (deploy.yml copies it).
+# IMAGE_TAG comes from /home/jona/apps/clipuh/.env, set only by rollback.yml.
+services:
+  web:
+    image: ghcr.io/jona1502/clipuh-website:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3020:8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
