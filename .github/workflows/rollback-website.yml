@@ -1,0 +1,60 @@
+name: Rollback website
+
+# Actions -> Rollback website -> Run workflow -> full 40-character git SHA of an
+# earlier working build, or "latest" to return to the current build.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Full git SHA (40 characters) of an earlier working build, or "latest"'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-clipuh-website
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Roll back to an immutable image
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          port: ${{ secrets.SERVER_PORT }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: IMAGE_TAG_INPUT
+          script: |
+            set -eu
+            cd /home/${{ secrets.SERVER_USER }}/apps/clipuh
+
+            echo "$IMAGE_TAG_INPUT" | grep -Eq '^([0-9a-f]{40}|latest)$' \
+              || { echo "Invalid: expected a full 40-character git SHA or 'latest'"; exit 1; }
+
+            # Persist the tag in .env so a manual "docker compose up -d" keeps it.
+            touch .env
+            sed -i '/^IMAGE_TAG=/d' .env
+            if [ "$IMAGE_TAG_INPUT" != "latest" ]; then
+              echo "IMAGE_TAG=$IMAGE_TAG_INPUT" >> .env
+            fi
+
+            docker compose config --quiet
+            docker compose pull
+
+            if ! docker compose up -d --wait --wait-timeout 180; then
+              docker compose ps
+              docker compose logs --no-color --tail=200 web
+              exit 1
+            fi
+
+            curl -fsS -o /dev/null -w 'origin: %{http_code}\n' http://127.0.0.1:3020/
+            echo "Active tag: ${IMAGE_TAG_INPUT}"
