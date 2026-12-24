@@ -3,17 +3,16 @@
  * development status of every capability shown on the homepage.
  *
  * Status must stay truthful to the desktop app (crates/*):
- * - "in-development": implemented in the current development build.
+ * - "in-development": implemented and part of the beta (see downloads.ts).
  * - "planned": designed, not implemented yet. Demos may show it, but the UI
  *   must label it as planned.
- * Nothing is "released": no public build exists (see site.download).
  * Never add performance numbers here unless they are measured and sourced.
  */
 
 export type FeatureStatus = "in-development" | "planned";
 
 export const statusLabel: Record<FeatureStatus, string> = {
-  "in-development": "In development",
+  "in-development": "In the beta",
   planned: "Planned",
 };
 
@@ -101,9 +100,9 @@ export const moreFeatures = {
 } as const;
 
 export const finalCta = {
-  title: "clipuh is in active development",
+  title: "Get the clipuh beta",
   description:
-    "There is no public build yet. Windows builds will be published here when they are ready.",
+    "Available for Windows and Linux. It is a beta: expect rough edges, and tell us what breaks.",
 } as const;
 
 /** App tour chapters: one homepage section per app page. */

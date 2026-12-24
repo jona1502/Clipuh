@@ -1,0 +1,76 @@
+---
+import Container from "@/components/ui/Container.astro";
+import { operator, type Operator } from "@/data/legal";
+import { site } from "@/data/site";
+import BaseLayout from "@/layouts/BaseLayout.astro";
+
+// Built only once the operator's details are filled in (src/data/legal.ts).
+export function getStaticPaths() {
+  if (!operator) return [];
+  return ["impressum", "datenschutz"].map((legal) => ({
+    params: { legal },
+    props: { op: operator },
+  }));
+}
+
+interface Props {
+  op: Operator;
+}
+
+const { op } = Astro.props;
+const imprint = Astro.params.legal === "impressum";
+const title = imprint ? "Impressum" : "Datenschutz";
+---
+
+<BaseLayout title={title} lang="de">
+  <Container
+    size="narrow"
+    class="text-text-secondary flex flex-col gap-5 py-16 md:py-24"
+  >
+    <h1 class="text-chapter text-text">{title}</h1>
+    <address class="not-italic">
+      {op.name}
+      {op.address.map((line) => (
+        <>
+          <br />
+          {line}
+        </>
+      ))}
+      <br />
+      E-Mail: <a href={`mailto:${op.email}`}>{op.email}</a>
+      {op.phone && (
+        <>
+          <br />
+          Telefon: {op.phone}
+        </>
+      )}
+      {imprint && op.vatId && (
+        <>
+          <br />
+          USt-IdNr.: {op.vatId}
+        </>
+      )}
+    </address>
+    {!imprint && (
+      <>
+        <h2 class="text-text">Website</h2>
+        <p>
+          Diese Website setzt keine eigenen Cookies und nutzt keine
+          Analysedienste. Sie wird über Cloudflare ausgeliefert. Dabei werden
+          technisch notwendige Verbindungsdaten wie die IP-Adresse verarbeitet.
+        </p>
+        <h2 class="text-text">Downloads</h2>
+        <p>
+          Die Programmdateien liegen bei GitHub. Beim Herunterladen verarbeitet
+          GitHub die IP-Adresse und weitere Verbindungsdaten.
+        </p>
+        <h2 class="text-text">Die App</h2>
+        <p>
+          {site.name} speichert Clips, Einstellungen und Protokolle nur auf dem
+          eigenen Rechner. Unter Windows fragt die installierte App bei GitHub
+          nach neuen Versionen. Das lässt sich in den Einstellungen abschalten.
+        </p>
+      </>
+    )}
+  </Container>
+</BaseLayout>

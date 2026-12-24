@@ -26,7 +26,7 @@ export const site = {
   name: "clipuh",
   tagline: "Your best moments. Always captured.",
   description:
-    "clipuh is a native game clipping app for Windows. Save the moments that matter instantly, control every audio source, and turn clips into highlights without leaving your game.",
+    "clipuh is a native game clipping app for Windows and Linux. Save the moments that matter instantly, control every audio source, and turn clips into highlights without leaving your game.",
 
   /**
    * Primary navigation: the four app tour chapters. Routes like /features
@@ -41,23 +41,6 @@ export const site = {
     { label: "Download", href: `#${sections.download}` },
   ] satisfies NavLink[],
 
-  /**
-   * Download availability. No public release exists yet: `url` stays null
-   * and the UI must render a "Coming soon" state. Set `url` to a real,
-   * published release asset or releases page when one exists — never invent
-   * one.
-   */
-  download: {
-    platform: "Windows",
-    available: false,
-    url: null as string | null,
-    statusLabel: "Coming soon",
-    note: "clipuh is in active development. Windows builds will be published here.",
-  },
-
-  /**
-   * Public source repository. The repository is private today, so this is
-   * null and no GitHub link is rendered.
-   */
-  repositoryUrl: null as string | null,
+  /** Public source repository and issue tracker. */
+  repositoryUrl: "https://github.com/jona1502/Clipuh",
 } as const;

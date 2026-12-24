@@ -1,11 +1,8 @@
 ---
 import Button from "@/components/ui/Button.astro";
 import Container from "@/components/ui/Container.astro";
+import { downloads, release } from "@/data/downloads";
 import { sections, site } from "@/data/site";
-
-const { download } = site;
-const directUrl = download.available ? download.url : null;
-const downloadHref = directUrl ?? `#${sections.download}`;
 ---
 
 <section
@@ -24,19 +21,29 @@ const downloadHref = directUrl ?? `#${sections.download}`;
         Instantly save your favorite gaming moments, manage your audio sources,
         and turn clips into highlights, without leaving your game.
       </p>
-      <div class="mt-8 flex w-full flex-col gap-3 min-[431px]:w-auto min-[431px]:flex-row">
-        <Button href={downloadHref} size="lg">
-          Download for {download.platform}
-          {!directUrl && (
-            <span class="bg-accent-foreground text-accent-hover text-caption ml-1 rounded-sm px-2 py-0.5 font-semibold">
-              {download.statusLabel}
-            </span>
-          )}
-        </Button>
-        <Button href={`#${sections.tour}`} variant="secondary" size="lg">
+      <div class="mt-8 flex w-full flex-col justify-center gap-3 sm:w-auto sm:flex-row">
+        {downloads.map((d, i) => (
+          <Button
+            href={d.url}
+            size="lg"
+            variant={i === 0 ? "primary" : "secondary"}
+          >
+            {d.action}
+          </Button>
+        ))}
+        <Button href={`#${sections.tour}`} variant="ghost" size="lg">
           Take the tour
         </Button>
       </div>
+      <p class="text-small text-text-muted mt-4">
+        {release.label} ·{" "}
+        <a
+          href={`#${sections.download}`}
+          class="hover:text-text underline underline-offset-4"
+        >
+          System requirements
+        </a>
+      </p>
     </div>
   </Container>
 </section>

@@ -6,11 +6,9 @@ import { site, type NavLink } from "@/data/site";
 import { withBase } from "@/lib/url";
 
 /*
- * Download CTA stays a link to the in-page #download section with a "Soon"
- * badge: no release exists (site.download.url is null), so we never link to a
- * fake URL, and the section is where the status is explained. If a real url
- * ever exists, point the CTA there and drop the badge.
- * The plain link list skips the #download entry because the CTA covers it.
+ * The Download CTA links to the in-page #download section, where the visitor
+ * picks a platform. The plain link list skips that entry.
+ * Links carry the base path so they also work from the legal pages.
  */
 const ctaHref = "#download";
 const ctaLabel = site.nav.find((l) => l.href === ctaHref)?.label ?? "Download";
@@ -19,10 +17,6 @@ const linkClass =
   "text-small text-text-secondary hover:text-text aria-[current=location]:text-text inline-flex min-h-11 items-center rounded-md px-3 font-medium transition-colors duration-150";
 const mobileLinkClass =
   "text-body text-text-secondary hover:bg-surface-hover hover:text-text aria-[current=location]:text-text flex min-h-11 items-center rounded-md px-3 font-medium";
-// Ink pill on the accent fill: accent-hover text on accent-foreground is
-// >= 4.5:1 at caption size (a translucent ink tint over accent was 3.6:1).
-const badgeClass =
-  "bg-accent-foreground text-accent-hover text-caption rounded-sm px-1.5 py-0.5";
 ---
 
 <header
@@ -35,7 +29,7 @@ const badgeClass =
     <nav aria-label="Primary" class="hidden items-center gap-1 md:flex">
       {links.map((l) => (
         <a
-          href={l.href}
+          href={withBase(l.href)}
           class={linkClass}
           data-nav-link
           data-nav-spans={l.spans?.join(" ")}
@@ -43,9 +37,8 @@ const badgeClass =
           {l.label}
         </a>
       ))}
-      <Button href={ctaHref} data-nav-link class="ml-3 min-h-11">
+      <Button href={withBase(ctaHref)} data-nav-link class="ml-3 min-h-11">
         {ctaLabel}
-        {!site.download.available && <span class={badgeClass}>Soon</span>}
       </Button>
     </nav>
 
@@ -77,7 +70,7 @@ const badgeClass =
       <nav aria-label="Primary mobile" class="flex flex-col gap-1">
         {links.map((l) => (
           <a
-            href={l.href}
+            href={withBase(l.href)}
             class={mobileLinkClass}
             data-nav-link
             data-nav-spans={l.spans?.join(" ")}
@@ -85,9 +78,8 @@ const badgeClass =
             {l.label}
           </a>
         ))}
-        <Button href={ctaHref} size="lg" data-nav-link class="mt-2">
+        <Button href={withBase(ctaHref)} size="lg" data-nav-link class="mt-2">
           {ctaLabel}
-          {!site.download.available && <span class={badgeClass}>Soon</span>}
         </Button>
       </nav>
     </Container>
