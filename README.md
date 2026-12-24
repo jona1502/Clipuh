@@ -102,7 +102,7 @@ generations is claimed.
 
 **Linux** (x86_64, Wayland or X11, as recent as Ubuntu 24.04) needs PipeWire, xdg-desktop-portal
 and GStreamer 1.24 or newer. Encoding is hardware only there too: VA-API on AMD and Intel, NVENC
-on NVIDIA (after 0.2.0-rc.2). Only AMD (RX 7700 XT) has been measured; Intel and NVIDIA are
+on NVIDIA (from 0.2.0-rc.3). Only AMD (RX 7700 XT) has been measured; Intel and NVIDIA are
 untested on real hardware. Packages per distribution and the hotkey setup are in
 [README-LINUX.md](packaging/linux/README-LINUX.md). macOS is not supported: there the app builds only as a stub that exits with a
 message.

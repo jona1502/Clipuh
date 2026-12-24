@@ -8,6 +8,8 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+## [0.2.0-rc.3] - 2026-12-24
+
 ### Added
 
 - Linux: NVIDIA graphics cards can record through NVENC (GStreamer's `nvcodec` plugin; needs the
@@ -193,7 +195,8 @@ release workflow existed.
 - Opening files and folders no longer blocks the UI. (#48)
 - Timeline scrolling, audio track order and the initial window size. (#52)
 
-[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.2...HEAD
+[Unreleased]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.3...HEAD
+[0.2.0-rc.3]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.2...v0.2.0-rc.3
 [0.2.0-rc.2]: https://github.com/jona1502/Clipuh/compare/v0.2.0-rc.1...v0.2.0-rc.2
 [0.2.0-rc.1]: https://github.com/jona1502/Clipuh/compare/v0.1.1...v0.2.0-rc.1
 [0.1.1]: https://github.com/jona1502/Clipuh/compare/v0.1.0...v0.1.1

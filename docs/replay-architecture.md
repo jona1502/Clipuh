@@ -167,7 +167,7 @@ export thread.
 
 ### Games only (pause while no game is in front)
 
-Setting `replay.games_only`, on by default since the version after 0.2.0-rc.2
+Setting `replay.games_only`, on by default since 0.2.0-rc.3
 (settings files that already name a value keep it). While it is on and no game is
 in the foreground, the session does not encode: the GPU Video Encode engine and
 the AAC encoders are idle.

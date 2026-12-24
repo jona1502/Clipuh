@@ -302,7 +302,8 @@ jobs:
           Linux x86_64 (Ubuntu 24.04 or newer):
 
           - \`$tgz\`: unpack it and run \`./install.sh\` (installs for your account into
-            \`~/.local\`). GStreamer (with the VA plugin), PipeWire and xdg-desktop-portal
+            \`~/.local\`). It records on AMD and Intel (VA-API) and NVIDIA (NVENC, new and
+            not yet tested on real cards). GStreamer, PipeWire and xdg-desktop-portal
             come from your system, see \`README-LINUX.md\` inside. It does not update
             itself: download the next release and run \`install.sh\` again.
 
