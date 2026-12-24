@@ -165,11 +165,11 @@ test("chapter headings and copy are visible without JavaScript", async ({
   for (const id of chapters)
     await expect(
       nav.getByRole("link", { name: navLabel[id], exact: true }),
-    ).toHaveAttribute("href", `#${id}`);
+    ).toHaveAttribute("href", `/#${id}`);
   // Every in-page link has a target.
-  for (const link of await page.locator('a[href^="#"]').all()) {
+  for (const link of await page.locator('a[href^="#"], a[href^="/#"]').all()) {
     const href = await link.getAttribute("href");
-    await expect(page.locator(href!)).toHaveCount(1);
+    await expect(page.locator(href!.replace(/^\//, ""))).toHaveCount(1);
   }
   expect(await noHorizontalScroll(page)).toBe(true);
   await context.close();

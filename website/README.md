@@ -68,6 +68,10 @@ Planned routes: `/features`, `/showcase`, `/download`, `/changelog`, `/docs`, `/
   Values mirror `crates/clipper-ui/src/theme/palette.rs`; keep them in sync.
 - **Imports** use the `@/` alias for `src/`.
 - `src/data/site.ts` is the single source for name, tagline and SEO defaults.
+- `src/data/downloads.ts` names the release behind the download buttons. After publishing a new
+  release, change `version` there and check the requirements.
+- `src/data/legal.ts` holds the operator for `/impressum` and `/datenschutz`; both pages are only
+  built once it is filled in.
 - Set `site` in `astro.config.mjs` once the production domain is known
   (enables canonical URLs and later a sitemap).
 

@@ -2,10 +2,10 @@
 import Button from "@/components/ui/Button.astro";
 import Container from "@/components/ui/Container.astro";
 import { featureIds, finalCta } from "@/data/features";
-import { sections, site } from "@/data/site";
+import { downloads, release, releaseNotesUrl } from "@/data/downloads";
 
-const { download } = site;
-const url = download.available ? download.url : null;
+const fileLink =
+  "hover:text-text inline-flex min-h-11 items-center underline underline-offset-4";
 ---
 
 <section
@@ -94,23 +94,44 @@ const url = download.available ? download.url : null;
       <p class="text-lead text-text-secondary relative mx-auto mt-4 max-w-xl">
         {finalCta.description}
       </p>
-      <div class="relative mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-        {url && (
-          <Button href={url} size="lg">
-            Download for {download.platform}
-          </Button>
-        )}
-        <Button
-          href={`#${sections.tour}`}
-          variant={url ? "secondary" : "primary"}
-          size="lg"
-        >
-          Take the tour
-        </Button>
-        <Button href={`#${sections.hero}`} variant="ghost" size="lg">
-          Back to top
-        </Button>
-      </div>
+
+      <ul class="relative mx-auto mt-10 grid max-w-4xl gap-4 text-left md:grid-cols-2">
+        {downloads.map((d) => (
+          <li
+            data-download={d.id}
+            class="border-glass-border bg-surface-raised/70 flex min-w-0 flex-col gap-4 rounded-2xl border p-5 md:p-6"
+          >
+            <h3>{d.name}</h3>
+            <ul class="text-small text-text-secondary flex list-disc flex-col gap-1.5 pl-5">
+              {d.requirements.map((r) => (
+                <li>{r}</li>
+              ))}
+            </ul>
+            <p class="text-small text-text-secondary">{d.install}</p>
+            <div class="mt-auto flex flex-col gap-2 pt-2">
+              <Button href={d.url} size="lg">
+                {d.action}
+              </Button>
+              <p class="text-small text-text-secondary flex flex-wrap justify-center gap-x-4">
+                {d.extra && (
+                  <a href={d.extra.url} class={fileLink}>
+                    {d.extra.label}
+                  </a>
+                )}
+                <a href={d.checksumUrl} class={fileLink}>
+                  SHA-256 <span class="sr-only">for {d.name}</span>
+                </a>
+              </p>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <p class="text-small text-text-secondary relative mt-6">
+        {release.label} ·{" "}
+        <a href={releaseNotesUrl} rel="noopener" class={fileLink}>
+          Release notes
+        </a>
+      </p>
     </div>
   </Container>
 </section>
