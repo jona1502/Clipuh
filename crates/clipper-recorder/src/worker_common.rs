@@ -110,6 +110,10 @@ pub(crate) fn update_replay_options(options: &mut ReplayOptions, command: &Recor
 }
 
 pub(crate) const STOP_REPLAY_FIRST: &str = "Stop instant replay first.";
+/// A save while the replay has waited for a game since it started. Names the
+/// setting, because it is on by default.
+pub(crate) const WAITING_FOR_GAME_HINT: &str = "Nothing was recorded yet: Instant Replay is waiting for a game. To clip the desktop or a game in a window, turn off \"Only record while a game is in the foreground\" in Settings > Replay.";
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

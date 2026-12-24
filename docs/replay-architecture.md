@@ -167,7 +167,8 @@ export thread.
 
 ### Games only (pause while no game is in front)
 
-Optional (`replay.games_only`, off by default). While it is on and no game is
+Setting `replay.games_only`, on by default since the version after 0.2.0-rc.2
+(settings files that already name a value keep it). While it is on and no game is
 in the foreground, the session does not encode: the GPU Video Encode engine and
 the AAC encoders are idle.
 
@@ -194,7 +195,7 @@ the AAC encoders are idle.
   say so. The buffer is kept untouched, so a save while paused works and
   produces the footage from before the pause. If nothing was recorded yet
   (paused since the start) the save fails with "Nothing was recorded yet:
-  Instant Replay is waiting for a game."
+  Instant Replay is waiting for a game" and a pointer to the setting.
 * Resume reuses the clock stall mechanism (`skip_stall`): the time that
   passed is cut out of the audio, video and pacer timelines by one shift, so
   time stamps continue without a gap, the muxer and exporter see one seamless

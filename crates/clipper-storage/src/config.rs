@@ -407,7 +407,8 @@ pub struct ReplaySettings {
     /// Upper bound for temporary SSD segments, in MiB.
     pub disk_limit_megabytes: u32,
     /// Record only while a game is in the foreground; otherwise the replay
-    /// waits without encoding and keeps what it already holds.
+    /// waits without encoding and keeps what it already holds. On by default,
+    /// so clipuh costs no encoder time on the desktop.
     pub games_only: bool,
     /// Show a silent notice once per game session when a game is being
     /// clipped. Applies whether or not `games_only` is on.
@@ -428,7 +429,7 @@ impl Default for ReplaySettings {
             cache_directory: None,
             disk_limit_megabytes: 4096,
             hotkey: DEFAULT_SAVE_REPLAY.to_owned(),
-            games_only: false,
+            games_only: true,
             announce_clipping: true,
             game_executables: Vec::new(),
         }
@@ -2484,8 +2485,8 @@ hotkey = \"F9\"
         assert!(!config.replay.enabled);
         assert_eq!(config.replay.cache_directory, None);
         assert_eq!(config.replay.disk_limit_megabytes, 4096);
-        // Game detection: off by default, the notice on.
-        assert!(!config.replay.games_only);
+        // Game detection and the notice are on by default.
+        assert!(config.replay.games_only);
         assert!(config.replay.announce_clipping);
         assert!(config.replay.game_executables.is_empty());
         let temp = TestDir::new();
@@ -2495,6 +2496,16 @@ hotkey = \"F9\"
             AppConfig::load_from(&path).expect("load").replay,
             config.replay
         );
+    }
+
+    #[test]
+    fn a_saved_games_only_choice_survives_the_new_default() {
+        let temp = TestDir::new();
+        let path = temp.path("off.toml");
+        fs::write(&path, "[replay]\ngames_only = false\n").expect("write");
+        let config = AppConfig::load_from(&path).expect("load");
+        assert!(!config.replay.games_only);
+        assert!(!config.replay_options().expect("options").games.games_only);
     }
 
     #[test]

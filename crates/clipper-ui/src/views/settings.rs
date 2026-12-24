@@ -1525,7 +1525,7 @@ impl ClipperWindow {
                 "settings-replay-games-only",
                 "Only record while a game is in the foreground",
                 Some(
-                    "Instant Replay waits without encoding until a game is in front, so the GPU stays idle on the desktop. Footage already buffered can still be saved.",
+                    "Instant Replay waits without encoding until a game is in front, so the GPU stays idle on the desktop. Turn this off to clip the desktop or games in a window.",
                 ),
                 self.config.replay.games_only,
                 true,

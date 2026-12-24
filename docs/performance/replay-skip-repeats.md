@@ -87,8 +87,8 @@ Any of these keeps the behaviour of `0.2.0-rc.1` for repeated slots:
 
 - `CLIPUH_SKIP_REPEATS=0` (also `off`, `false`, `no`) in the environment, for
   A/B runs; `PacketEncoder::set_skip_repeats(false)` before the first frame.
-- B-frames configured (the Quality profile on non-AMD hardware has 2) or
-  observed (reordered output).
+- B-frames observed (reordered output). Replay no longer configures any, on any
+  vendor (`H264Tuning::for_replay`).
 - The MFT does not support `CODECAPI_AVEncVideoForceKeyFrame`.
 - SPS/PPS not supported: interlaced, `pic_order_cnt_type = 1`, slice groups,
   explicit weighted prediction, not 4:2:0, unusual sizes.
@@ -184,7 +184,7 @@ pictures.
   by the fallbacks above, not by measurement. Expected differences: NVENC and
   Intel MFTs support `ForceKeyFrame`; their SPS may use a larger POC lsb (fewer
   forced real repeats) or `pic_order_cnt_type = 2` (one skip picture in a row);
-  Intel's Quality profile has B-frames configured and therefore never skips.
+  B-frames are off for replay on all vendors, so Quality can skip there too.
 - Hardware decoders other than Media Foundation's and FFmpeg's software path
   (browsers, phones, TVs). Mixing CAVLC and CABAC pictures and two PPS in
   `avcC` is standard, but only the two decoders above were run.
