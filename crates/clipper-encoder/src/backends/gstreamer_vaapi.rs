@@ -1,6 +1,7 @@
-//! Linux hardware H.264 packet encoder: GStreamer VA-API (`vapostproc` +
-//! `vah264enc`), AMD (radeonsi) and Intel (iHD/i965 through the same `va`
-//! elements).
+//! Linux hardware H.264 packet encoder over GStreamer: VA-API (`vapostproc` +
+//! `vah264enc`) for AMD (radeonsi) and Intel (iHD/i965 through the same `va`
+//! elements), NVENC (`cudaupload` + `cudaconvertscale` + `nvcudah264enc` /
+//! `nvh264enc`) for NVIDIA. See [`Backend`].
 //!
 //! The counterpart of the Windows `packet_encoder::PacketEncoder` with the
 //! same contract for the replay buffer (`clipper-replay`): the encoder hands
@@ -14,6 +15,12 @@
 //!   -> vapostproc (BGRx -> NV12 BT.709 limited range, scaling, VA memory)
 //!   -> vah264enc (CBR / VBR, no B-frames, IDR every 2 s, byte-stream AU)
 //!   -> appsink (bounded; polled by the caller, nothing blocks)
+//!
+//! NVIDIA:
+//! appsrc (BGRx/BGRA, system memory only)
+//!   -> cudaupload -> cudaconvertscale (NV12 BT.709, scaling, CUDA memory)
+//!   -> nvcudah264enc (GStreamer 1.24) or nvh264enc (1.26 and newer)
+//!   -> appsink
 //! ```
 //!
 //! * Input is a [`gst::Sample`] (what a `pipewiresrc ! appsink` delivers) or,
@@ -35,9 +42,10 @@
 //!   an unusable encoder or format fail at creation instead of on the first
 //!   frame. [`PacketEncoder::layout`] has a video track only; the caller
 //!   appends its AAC tracks.
-//! * Never software: only `va*h264enc` elements flagged `Hardware` are used;
-//!   without one [`EncoderError::NoHardwareEncoder`] is returned. NVIDIA
-//!   (`nvh264enc`) is not wired up (see the module tests/docs).
+//! * Never software: only `va*h264enc` and NVENC elements flagged `Hardware`
+//!   are used; without one [`EncoderError::NoHardwareEncoder`] is returned.
+//! * `cudaupload` cannot import DMA-BUF. [`accepts_dmabuf`] tells the capture
+//!   side whether to ask the compositor for it.
 //!
 //! Timestamps: `sample_time`/`duration` are ticks (100 ns); they become
 //! buffer PTS/duration in nanoseconds (`ticks * 100`) and come back as the
@@ -89,8 +97,9 @@ pub const AMD_VENDOR_ID: &str = crate::codecs::AMD_VENDOR_ID;
 
 #[derive(Debug)]
 pub enum EncoderError {
-    /// No hardware H.264 encoder is available (no `va*h264enc` element, so
-    /// no VA-API driver with H.264 encode). There is no software fallback.
+    /// No hardware H.264 encoder is available (neither a `va*h264enc` nor an
+    /// NVENC element, so no driver with H.264 encode). There is no software
+    /// fallback.
     NoHardwareEncoder,
     /// The encoder rejected the requested format (resolution, fps, profile).
     UnsupportedFormat(String),
@@ -156,9 +165,9 @@ pub struct HardwareEncoderInfo {
     pub factory: String,
     /// Human readable name, e.g. "VA-API H.264 Encoder in AMD Radeon RX 7700 XT".
     pub description: String,
-    /// DRM render node, e.g. `/dev/dri/renderD128`.
+    /// DRM render node, e.g. `/dev/dri/renderD128` (VA-API only).
     pub device_path: Option<String>,
-    /// `VEN_xxxx` of the render node's PCI vendor.
+    /// `VEN_xxxx` of the GPU's PCI vendor.
     pub vendor: Option<String>,
 }
 
@@ -168,6 +177,71 @@ pub struct HardwareEncoderInfo {
 
 fn init_gstreamer() -> Result<(), EncoderError> {
     gst::init().map_err(gst_error)
+}
+
+/// PCI vendor id of NVIDIA in the shared `VEN_xxxx` form.
+pub const NVIDIA_VENDOR_ID: &str = "VEN_10DE";
+
+/// The GStreamer element family an encoder belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    /// `va` plugin: AMD and Intel.
+    Va,
+    /// `nvcodec` plugin: NVIDIA, CUDA mode.
+    Nvenc,
+}
+
+impl Backend {
+    fn of_factory(name: &str) -> Option<Self> {
+        if is_va_h264_factory(name) {
+            Some(Self::Va)
+        } else if is_nvenc_h264_factory(name) {
+            Some(Self::Nvenc)
+        } else {
+            None
+        }
+    }
+
+    /// Caps feature of the NV12 frames the encoder takes.
+    fn memory_feature(self) -> &'static str {
+        match self {
+            Self::Va => "memory:VAMemory",
+            Self::Nvenc => "memory:CUDAMemory",
+        }
+    }
+
+    fn properties(self, tuning: &H264Tuning, vbr: bool) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Va => encoder_properties(tuning, vbr),
+            Self::Nvenc => nvenc_properties(tuning),
+        }
+    }
+}
+
+/// Whether `name` is an NVENC H.264 encoder factory in CUDA mode:
+/// `nvcudah264enc` up to GStreamer 1.24, `nvh264enc` from 1.26 on, and their
+/// second-GPU forms (`nvcudah264device1enc`, `nvh264device1enc`). GStreamer
+/// 1.24 also has an older element called `nvh264enc`; `candidates` tells the
+/// two apart by [`is_current_nvenc_element`].
+fn is_nvenc_h264_factory(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("nvcudah264")
+        .or_else(|| name.strip_prefix("nvh264"))
+    else {
+        return false;
+    };
+    match rest.strip_prefix("device") {
+        Some(device) => device.strip_suffix("enc").is_some_and(|index| {
+            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        None => rest == "enc",
+    }
+}
+
+/// The maintained NVENC element (presets `p1` to `p7`, `tune`). The legacy
+/// `nvh264enc` of GStreamer 1.24 has neither and is never used.
+fn is_current_nvenc_element(element: &gst::Element) -> bool {
+    element.find_property("tune").is_some() && has_enum_nick(element, "preset", "p1")
 }
 
 /// Whether `name` is a VA-API H.264 encoder factory: `vah264enc`,
@@ -186,12 +260,15 @@ fn is_va_h264_factory(name: &str) -> bool {
     matches!(rest, "h264enc" | "h264lpenc")
 }
 
-/// Selection order: the default device's normal encoder, its low-power
-/// variant, then other devices by name.
+/// Selection order: the default VA-API device's normal encoder, its low-power
+/// variant, other VA-API devices by name, then NVENC. VA-API comes first
+/// because it takes the compositor's DMA-BUF frames without a copy.
 fn factory_order(name: &str) -> (u8, String) {
     let rank = match name {
         "vah264enc" => 0,
         "vah264lpenc" => 1,
+        "nvcudah264enc" | "nvh264enc" => 3,
+        _ if is_nvenc_h264_factory(name) => 4,
         _ => 2,
     };
     (rank, name.to_owned())
@@ -213,6 +290,7 @@ fn vendor_of_render_node(path: &str) -> Option<String> {
 }
 
 struct Candidate {
+    backend: Backend,
     info: HardwareEncoderInfo,
     factory: gst::ElementFactory,
 }
@@ -238,8 +316,8 @@ impl Candidate {
 }
 
 /// Hardware H.264 encoders in the order they are tried. Empty without a
-/// working VA-API driver (the `va` plugin only registers encoders the driver
-/// supports).
+/// working driver (the `va` and `nvcodec` plugins only register encoders the
+/// driver supports).
 fn candidates() -> Vec<Candidate> {
     if gst::init().is_err() {
         return Vec::new();
@@ -249,22 +327,30 @@ fn candidates() -> Vec<Candidate> {
         gst::Rank::NONE,
     )
     .into_iter()
-    .filter(|factory| is_va_h264_factory(factory.name().as_str()))
     // Software encoders are never acceptable: demand the Hardware klass.
     .filter(|factory| {
         factory
             .metadata(gst::ELEMENT_METADATA_KLASS)
             .is_some_and(|klass| klass.split('/').any(|part| part == "Hardware"))
     })
-    .map(|factory| {
-        let device_path = factory
-            .create()
-            .build()
-            .ok()
-            .filter(|element| element.find_property("device-path").is_some())
-            .map(|element| element.property::<String>("device-path"));
-        let vendor = device_path.as_deref().and_then(vendor_of_render_node);
-        Candidate {
+    .filter_map(|factory| {
+        let backend = Backend::of_factory(factory.name().as_str())?;
+        let element = factory.create().build().ok();
+        let (device_path, vendor) = match backend {
+            Backend::Va => {
+                let device_path = element
+                    .filter(|element| element.find_property("device-path").is_some())
+                    .map(|element| element.property::<String>("device-path"));
+                let vendor = device_path.as_deref().and_then(vendor_of_render_node);
+                (device_path, vendor)
+            }
+            Backend::Nvenc => {
+                element.filter(is_current_nvenc_element)?;
+                (None, Some(NVIDIA_VENDOR_ID.to_owned()))
+            }
+        };
+        Some(Candidate {
+            backend,
             info: HardwareEncoderInfo {
                 factory: factory.name().to_string(),
                 description: factory
@@ -275,7 +361,7 @@ fn candidates() -> Vec<Candidate> {
                 vendor,
             },
             factory,
-        }
+        })
     })
     .collect();
     found.sort_by_key(|candidate| factory_order(&candidate.info.factory));
@@ -300,6 +386,18 @@ pub fn primary_hardware_vendor() -> Option<&'static str> {
                 .and_then(|info| info.vendor)
         })
         .as_deref()
+}
+
+/// Whether the encoder the recorder will use takes DMA-BUF frames. `false`
+/// for NVENC: the capture then has to ask for system memory, otherwise the
+/// compositor hands out buffers `cudaupload` cannot read.
+pub fn accepts_dmabuf() -> bool {
+    static ACCEPTS: OnceLock<bool> = OnceLock::new();
+    *ACCEPTS.get_or_init(|| {
+        candidates()
+            .first()
+            .is_none_or(|candidate| candidate.backend == Backend::Va)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +448,55 @@ fn encoder_properties(tuning: &H264Tuning, vbr: bool) -> Vec<(&'static str, Stri
     }
     if let Some(refs) = tuning.max_ref_frames {
         properties.push(("ref-frames", refs.to_string()));
+    }
+    properties
+}
+
+/// NVENC preset for a `quality_vs_speed` of 0 (`p1`, fastest) to 100 (`p5`).
+/// `p6` and `p7` are left out: they cost far more encoder time, and the
+/// encoder has to keep up with a game at up to 120 fps.
+fn nvenc_preset(quality_vs_speed: u32) -> String {
+    format!("p{}", 1 + (quality_vs_speed.min(100) * 4 + 50) / 100)
+}
+
+/// NVENC properties for `tuning`. GStreamer 1.26 renamed several of them, so
+/// both names are listed and [`apply_properties`] skips the unknown one.
+/// Unlike `vah264enc`, `bitrate` is the mean and `max-bitrate` the VBR peak.
+/// No B-frames and no lookahead, for the reasons in [`encoder_properties`].
+fn nvenc_properties(tuning: &H264Tuning) -> Vec<(&'static str, String)> {
+    let mean_kbps = (tuning.bitrate_bps / 1000).max(1);
+    let peak_kbps = (tuning.peak_bitrate_bps / 1000).max(mean_kbps);
+    let off = || "false".to_owned();
+    let on = || "true".to_owned();
+    let mut properties = vec![
+        ("preset", nvenc_preset(tuning.quality_vs_speed)),
+        ("tune", "high-quality".to_owned()),
+        ("gop-size", tuning.gop_frames.to_string()),
+        // 1.24 name, then the 1.26 name.
+        ("b-frames", "0".to_owned()),
+        ("bframes", "0".to_owned()),
+        ("zero-reorder-delay", on()),
+        ("zerolatency", on()),
+        ("rc-lookahead", "0".to_owned()),
+        // Skip pictures need every P picture to be a reference.
+        ("nonref-p", off()),
+        ("aud", off()),
+        ("qos", off()),
+        // SPS/PPS in front of every IDR, like the VA-API stream.
+        ("repeat-sequence-header", on()),
+        ("bitrate", mean_kbps.to_string()),
+    ];
+    let mode = match tuning.rate_control {
+        RateControl::PeakConstrainedVbr if peak_kbps > mean_kbps => {
+            properties.push(("max-bitrate", peak_kbps.to_string()));
+            "vbr"
+        }
+        _ => "cbr",
+    };
+    properties.push(("rate-control", mode.to_owned()));
+    properties.push(("rc-mode", mode.to_owned()));
+    if let Some(cabac) = tuning.cabac {
+        properties.push(("cabac", cabac.to_string()));
     }
     properties
 }
@@ -413,7 +560,7 @@ impl Pipeline {
         };
         let encoder = candidate.factory.create().build().map_err(gst_error)?;
         let vbr = has_enum_nick(&encoder, "rate-control", "vbr");
-        apply_properties(&encoder, &encoder_properties(tuning, vbr));
+        apply_properties(&encoder, &candidate.backend.properties(tuning, vbr));
 
         let (width, height, fps) = (config.output_width, config.output_height, config.fps);
         let src = gst_app::AppSrc::builder()
@@ -428,7 +575,11 @@ impl Pipeline {
             .do_timestamp(false)
             .block(false)
             .build();
-        let postproc = make(&candidate.postproc_factory())?;
+        // The last element converts and scales; NVENC needs an upload first.
+        let (upload, postproc) = match candidate.backend {
+            Backend::Va => (None, make(&candidate.postproc_factory())?),
+            Backend::Nvenc => (Some(make("cudaupload")?), make("cudaconvertscale")?),
+        };
         if postproc.find_property("qos").is_some() {
             postproc.set_property("qos", false);
         }
@@ -439,7 +590,8 @@ impl Pipeline {
             .property(
                 "caps",
                 parse_caps(&format!(
-                    "video/x-raw(memory:VAMemory),format=NV12,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709"
+                    "video/x-raw({}),format=NV12,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709",
+                    candidate.backend.memory_feature()
                 ))?,
             )
             .build()
@@ -460,16 +612,11 @@ impl Pipeline {
             .build();
 
         let pipeline = gst::Pipeline::new();
-        let elements: [&gst::Element; 6] = [
-            src.upcast_ref(),
-            &postproc,
-            &nv12,
-            &encoder,
-            &h264,
-            sink.upcast_ref(),
-        ];
-        pipeline.add_many(elements).map_err(gst_error)?;
-        gst::Element::link_many(elements).map_err(gst_error)?;
+        let mut elements: Vec<&gst::Element> = vec![src.upcast_ref()];
+        elements.extend(upload.as_ref());
+        elements.extend([&postproc, &nv12, &encoder, &h264, sink.upcast_ref()]);
+        pipeline.add_many(&elements).map_err(gst_error)?;
+        gst::Element::link_many(&elements).map_err(gst_error)?;
         let bus = pipeline
             .bus()
             .ok_or_else(|| gst_error("pipeline has no bus"))?;

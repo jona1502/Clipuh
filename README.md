@@ -5,14 +5,14 @@
 <h1 align="center">clipuh</h1>
 
 <p align="center">
-  Instant replay and screen recording for Windows, written in Rust.
+  Instant replay and screen recording for Windows and Linux, written in Rust.
 </p>
 
 clipuh keeps a rolling replay buffer of your screen and saves the last moments as an MP4 clip
 when you press a global hotkey. It also records manually, keeps a library of your clips and
 includes a non-destructive editor for trimming them and mixing their audio tracks. The UI is
 built with [GPUI](https://github.com/zed-industries/zed) (Zed's UI framework); capture and encoding use Windows Graphics Capture and
-Media Foundation hardware encoders.
+Media Foundation hardware encoders on Windows, PipeWire and GStreamer (VA-API, NVENC) on Linux.
 
 **[Download Windows x64 Setup](https://github.com/jona1502/Clipuh/releases/download/v0.1.1/clipuh-setup.exe)** · [Latest release](https://github.com/jona1502/Clipuh/releases/latest)
 
@@ -98,8 +98,11 @@ Hardware validation so far was done on an AMD Radeon RX 9070 XT. NVIDIA and Inte
 the same Media Foundation path but have not been measured; no list of supported GPU
 generations is claimed.
 
-Linux support is in progress: the window opens, but recording and most desktop integration are
-not implemented yet. macOS is not supported: there the app builds only as a stub that exits with a
+**Linux** (x86_64, Wayland or X11, as recent as Ubuntu 24.04) needs PipeWire, xdg-desktop-portal
+and GStreamer 1.24 or newer. Encoding is hardware only there too: VA-API on AMD and Intel, NVENC
+on NVIDIA (after 0.2.0-rc.2). Only AMD (RX 7700 XT) has been measured; Intel and NVIDIA are
+untested on real hardware. Packages per distribution and the hotkey setup are in
+[README-LINUX.md](packaging/linux/README-LINUX.md). macOS is not supported: there the app builds only as a stub that exits with a
 message.
 
 ## Installation

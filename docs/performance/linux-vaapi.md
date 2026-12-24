@@ -64,11 +64,33 @@ design), timestamps stay regular. `CLIPUH_SKIP_REPEATS=0` disables.
 
 ## Not covered
 
-NVIDIA (`nvh264enc`/NVENC) is not wired up: no NVIDIA hardware here, and its
-input path (CUDA memory, `cudaconvert`) differs. Intel uses the same `va`
+NVIDIA is wired up but **was never run on NVIDIA hardware**; see the next
+section. Intel uses the same `va`
 elements (`vah264enc`/`vah264lpenc`) but was not tested. DMA-BUF input was
 verified with a `vapostproc` DMA_DRM `XR24` producer; real PipeWire
 screencast buffers (compositor modifiers) were not tried.
+
+## NVIDIA (NVENC), unverified
+
+`appsrc (system memory) -> cudaupload -> cudaconvertscale (NV12 BT.709,
+CUDAMemory) -> nvcudah264enc | nvh264enc -> appsink`. Element and property
+names were taken from the GStreamer 1.24.2 and 1.26.5 sources:
+
+* 1.24 calls the maintained element `nvcudah264enc` (`rate-control`,
+  `b-frames`, `zero-reorder-delay`), 1.26 `nvh264enc` (`rc-mode`, `bframes`,
+  `zerolatency`). 1.24's own `nvh264enc` is a legacy element and is skipped.
+* `bitrate` is the mean and `max-bitrate` the peak. Presets `p1`, `p3`, `p5`
+  for Performance, Balanced, Quality; no B-frames, no lookahead.
+* `cudaupload` cannot import DMA-BUF, so the capture asks for system memory
+  when NVENC is the encoder (one copy per frame).
+* VA-API is tried first. A machine with an AMD or Intel GPU that can encode
+  next to the NVIDIA card therefore uses that one. If all VA-API encoders fail
+  to open after the capture negotiated DMA-BUF, NVENC cannot take the frames.
+
+To validate on an NVIDIA machine: the ignored tests and the benchmark below
+(encoder name, 130 packets with IDRs at 0 and 120, no drops at 1080p60),
+then a real replay with a static and a moving scene, and `ffmpeg -v error -i
+clip.mp4 -f null -`.
 
 Tools: `cargo run --release -p clipper-encoder --example gst_vaapi_bench --
 size=1920x1080 seconds=10 profile=quality out=clip.mp4` and the ignored tests

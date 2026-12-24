@@ -86,6 +86,85 @@ fn factory_names() {
 }
 
 #[test]
+fn nvenc_factory_names() {
+    for name in [
+        "nvcudah264enc",
+        "nvh264enc",
+        "nvcudah264device1enc",
+        "nvh264device1enc",
+    ] {
+        assert_eq!(Backend::of_factory(name), Some(Backend::Nvenc), "{name}");
+    }
+    for name in [
+        "nvh265enc",
+        "nvcudah265enc",
+        "nvh264dec",
+        "nvautogpuh264enc",
+        "nvh264deviceenc",
+        "nvh264devicexenc",
+        "x264enc",
+        "openh264enc",
+    ] {
+        assert_eq!(Backend::of_factory(name), None, "{name}");
+    }
+    assert_eq!(Backend::of_factory("vah264enc"), Some(Backend::Va));
+    // Any VA-API device first, then the first NVIDIA GPU, then further ones.
+    assert!(factory_order("varenderD129h264enc") < factory_order("nvh264enc"));
+    assert!(factory_order("nvh264enc") < factory_order("nvh264device1enc"));
+    assert!(factory_order("nvcudah264enc") < factory_order("nvcudah264device1enc"));
+}
+
+#[test]
+fn nvenc_quality_is_vbr_with_mean_and_peak() {
+    let tuning = H264Tuning::new(QualityProfile::Quality, 16, 60);
+    let properties = nvenc_properties(&tuning);
+    // Both the 1.24 and the 1.26 property names.
+    for name in ["rate-control", "rc-mode"] {
+        assert_eq!(property(&properties, name), Some("vbr"), "{name}");
+    }
+    // Unlike vah264enc: `bitrate` is the mean, not the peak.
+    assert_eq!(property(&properties, "bitrate"), Some("24000"));
+    assert_eq!(property(&properties, "max-bitrate"), Some("48000"));
+    assert_eq!(property(&properties, "gop-size"), Some("120"));
+    assert_eq!(property(&properties, "preset"), Some("p5"));
+}
+
+#[test]
+fn nvenc_never_reorders_and_repeats_the_headers() {
+    for profile in [
+        QualityProfile::Performance,
+        QualityProfile::Balanced,
+        QualityProfile::Quality,
+    ] {
+        let properties = nvenc_properties(&H264Tuning::new(profile, 16, 60));
+        for (name, value) in [
+            ("b-frames", "0"),
+            ("bframes", "0"),
+            ("rc-lookahead", "0"),
+            ("nonref-p", "false"),
+            ("zero-reorder-delay", "true"),
+            ("zerolatency", "true"),
+            ("repeat-sequence-header", "true"),
+        ] {
+            assert_eq!(property(&properties, name), Some(value), "{name}");
+        }
+    }
+}
+
+#[test]
+fn nvenc_performance_is_cbr_with_the_fastest_preset() {
+    let properties = nvenc_properties(&H264Tuning::new(QualityProfile::Performance, 16, 60));
+    for name in ["rate-control", "rc-mode"] {
+        assert_eq!(property(&properties, name), Some("cbr"), "{name}");
+    }
+    assert_eq!(property(&properties, "bitrate"), Some("16000"));
+    assert_eq!(property(&properties, "max-bitrate"), None);
+    assert_eq!(property(&properties, "preset"), Some("p1"));
+    assert_eq!(nvenc_preset(50), "p3");
+    assert_eq!(nvenc_preset(1000), "p5");
+}
+
+#[test]
 fn vendor_ids_match_the_shared_format() {
     assert_eq!(vendor_from_sysfs("0x1002\n").as_deref(), Some("VEN_1002"));
     assert_eq!(vendor_from_sysfs("0x10de").as_deref(), Some("VEN_10DE"));
@@ -176,10 +255,10 @@ fn odd_sizes_are_rejected_before_any_pipeline_is_built() {
     ));
 }
 
-// ---- real hardware (ignored in CI: needs a VA-API H.264 encoder) -----------
+// ---- real hardware (ignored in CI: needs a hardware H.264 encoder (VA-API or NVENC)) -----------
 
 #[test]
-#[ignore = "needs a VA-API H.264 encoder"]
+#[ignore = "needs a hardware H.264 encoder (VA-API or NVENC)"]
 fn lists_hardware_encoders_and_vendor() {
     let list = hardware_h264_encoders();
     println!("hardware H.264 encoders: {list:#?}");
@@ -189,7 +268,7 @@ fn lists_hardware_encoders_and_vendor() {
 }
 
 #[test]
-#[ignore = "needs a VA-API H.264 encoder"]
+#[ignore = "needs a hardware H.264 encoder (VA-API or NVENC)"]
 fn encodes_a_replay_stream() {
     let size = (1280, 720);
     let mut encoder = PacketEncoder::create(&config(size.0, size.1, 60)).expect("create");
@@ -238,7 +317,7 @@ fn encodes_a_replay_stream() {
 }
 
 #[test]
-#[ignore = "needs a VA-API H.264 encoder"]
+#[ignore = "needs a hardware H.264 encoder (VA-API or NVENC)"]
 fn requested_keyframe_lands_on_the_chosen_frame() {
     let size = (1280, 720);
     let mut encoder = PacketEncoder::create(&config(size.0, size.1, 60)).expect("create");
@@ -260,7 +339,7 @@ fn requested_keyframe_lands_on_the_chosen_frame() {
 }
 
 #[test]
-#[ignore = "needs a VA-API H.264 encoder"]
+#[ignore = "needs a hardware H.264 encoder (VA-API or NVENC)"]
 fn submit_drops_instead_of_blocking_when_the_encoder_is_behind() {
     let size = (1920, 1080);
     let mut encoder = PacketEncoder::create(&config(size.0, size.1, 60)).expect("create");

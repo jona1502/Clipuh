@@ -8,6 +8,15 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ## [Unreleased]
 
+### Added
+
+- Linux: NVIDIA graphics cards can record through NVENC (GStreamer's `nvcodec` plugin; needs the
+  proprietary driver). Not yet verified on NVIDIA hardware. AMD and Intel keep using VA-API.
+
+### Changed
+
+- Linux: the message shown without a hardware encoder says what AMD, Intel and NVIDIA need.
+
 ## [0.2.0-rc.2] - 2026-12-12
 
 ### Added

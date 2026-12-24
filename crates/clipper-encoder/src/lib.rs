@@ -1,6 +1,6 @@
 //! Hardware video encoding. Windows uses Media Foundation hardware MFTs
-//! (NVENC, AMF, Quick Sync); Linux uses GStreamer's VA-API H.264 encoder
-//! (AMD and Intel). Neither ever falls back to software encoding.
+//! (NVENC, AMF, Quick Sync); Linux uses GStreamer's VA-API (AMD and
+//! Intel) and NVENC (NVIDIA) H.264 encoders. Neither ever falls back to software encoding.
 //!
 //! `unsafe` is denied crate-wide and allowed only inside the Windows FFI
 //! backend, where each call documents its invariants. The Linux backend is
