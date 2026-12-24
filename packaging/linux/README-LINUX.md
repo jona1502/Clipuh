@@ -18,8 +18,12 @@ a distribution at least that recent. GStreamer plugins and the portal come from 
   (`vah264enc`; needs a Mesa VA-API driver such as radeonsi, or `intel-media-va-driver`
   (iHD) on Intel). `pipewiresrc` comes from PipeWire's GStreamer plugin
   (`gstreamer1.0-pipewire` on Debian/Ubuntu, `gst-plugin-pipewire` on Arch).
-- An AAC encoder plugin: `gst-libav` (`avenc_aac`; `gstreamer1.0-libav` on Debian/Ubuntu).
-  The current build records video only, so this is a recommendation for audio.
+- NVIDIA: the proprietary driver with its CUDA and NVENC libraries (`libcuda.so.1`,
+  `libnvidia-encode.so.1`) and the `nvcodec` plugin from the GStreamer bad plugins. Check with
+  `gst-inspect-1.0 nvcodec`: it must list `nvcudah264enc` (GStreamer 1.24) or `nvh264enc`
+  (1.26 and newer). NVIDIA support is new and has not been tested on many cards.
+- An AAC encoder plugin for audio: `gst-libav` (`avenc_aac`; `gstreamer1.0-libav` on
+  Debian/Ubuntu).
 - PipeWire (with WirePlumber) for screen and audio capture.
 - `xdg-desktop-portal` and a backend for your desktop (`-hyprland`, `-kde`, `-gnome`, `-wlr`,
   `-gtk`). Screen capture and the global hotkey go through it.

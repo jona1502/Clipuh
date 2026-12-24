@@ -259,7 +259,7 @@ Assets (published next to the Windows files; checksum format identical):
   GlobalShortcuts portal registration, which needs an installed desktop file of that name.
 - **Runtime dependencies** are not bundled: GStreamer 1.24+ (base, good, bad with the VA plugin
   for `vah264enc`, `gstreamer1.0-pipewire`, an AAC encoder such as gst-libav), PipeWire, `xdg-desktop-portal` with a desktop
-  backend, a VA-API driver, Vulkan drivers. The list for each distribution is in
+  backend, a VA-API driver (AMD, Intel) or the proprietary NVIDIA driver, Vulkan drivers. The list for each distribution is in
   `README-LINUX.md`. An AppImage is not built: it could not bundle the host's GPU drivers and
   GStreamer plugins reliably, so the tar.gz is the only Linux asset for now.
 - **No auto-update:** Velopack is Windows-only. Linux users download the next release and run

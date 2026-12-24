@@ -1,5 +1,5 @@
-//! The Linux session encoder: hardware H.264 video (VA-API through GStreamer)
-//! plus one software AAC-LC encoder per audio track, behind the one API the
+//! The Linux session encoder: hardware H.264 video (VA-API or NVENC through
+//! GStreamer) plus one software AAC-LC encoder per audio track, behind the one API the
 //! recorder session needs. The counterpart of the Windows `PacketEncoder`
 //! with its audio stages.
 //!
@@ -18,8 +18,8 @@ use gstreamer as gst;
 use crate::logic::{Failure, FailureKind};
 use crate::recording_audio::AudioSink;
 
-/// What the user is told when the machine has no VA-API H.264 encoder.
-const NO_ENCODER_HINT: &str = "no hardware H.264 encoder is available (a VA-API driver such as mesa or intel-media-driver is needed)";
+/// What the user is told when the machine has no hardware H.264 encoder.
+const NO_ENCODER_HINT: &str = "no hardware H.264 encoder is available (AMD and Intel need a VA-API driver such as mesa or intel-media-driver, NVIDIA the proprietary driver with CUDA; both need the GStreamer \"bad\" plugins)";
 
 /// Encoder errors as session failures: unsupported hardware or settings are
 /// `Configuration` (retrying cannot help), pipeline errors `EncoderFailure`.

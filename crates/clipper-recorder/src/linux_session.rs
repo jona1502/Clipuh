@@ -1,5 +1,5 @@
 //! One capture session on Linux: frames from the screen-cast portal (or a test
-//! source) -> pacing -> fixed-rate slots -> VA-API H.264 + AAC packets -> the
+//! source) -> pacing -> fixed-rate slots -> hardware H.264 + AAC packets -> the
 //! hybrid replay buffer, all driven from the recorder worker thread.
 //!
 //! It serves both Instant Replay and a manual recording, which differ only in
@@ -39,7 +39,7 @@ use clipper_core::recording::{
     CaptureSource, GameSettings, RecorderEndpoint, RecordingAudioOptions, RecordingOptions,
     RecordingStats, ReplayOptions, ReplayStatus, SourceKind,
 };
-use clipper_encoder::backends::gstreamer_vaapi::{EncoderConfig, SubmitOutcome};
+use clipper_encoder::backends::gstreamer_vaapi::{EncoderConfig, SubmitOutcome, accepts_dmabuf};
 use clipper_platform::os::foreground;
 use clipper_replay::EncodedPacket;
 use clipper_replay::disk::DiskConfig;
@@ -213,6 +213,8 @@ pub(crate) fn open_portal(
                 target,
                 restore_token,
                 max_fps: Some(fps),
+                // NVENC takes system memory only.
+                prefer_dmabuf: accepts_dmabuf(),
                 ..CaptureOptions::default()
             },
             link.handler(),
