@@ -134,6 +134,18 @@ impl H264Tuning {
             ..self
         }
     }
+
+    /// The tuning for Instant Replay, which encodes all the time: no
+    /// B-frames on any vendor. They reorder the pictures, and then repeated
+    /// frames cannot become software skip pictures ([`skip`]), so a static
+    /// screen would keep the encoder as busy as a game. Manual recordings
+    /// keep them.
+    pub fn for_replay(self) -> Self {
+        Self {
+            b_frames: 0,
+            ..self
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +181,26 @@ mod tests {
                 assert_eq!(tuning.for_vendor(profile, Some(AMD_VENDOR_ID)), tuning);
             }
         }
+    }
+
+    #[test]
+    fn replay_never_uses_b_frames_and_changes_nothing_else() {
+        for profile in QualityProfile::ALL {
+            for vendor in [Some("VEN_10DE"), Some("VEN_8086"), Some("VEN_1002"), None] {
+                let tuning = H264Tuning::new(profile, 16, 60).for_vendor(profile, vendor);
+                let replay = tuning.for_replay();
+                assert_eq!(replay.b_frames, 0, "{profile:?} {vendor:?}");
+                assert_eq!(
+                    H264Tuning {
+                        b_frames: tuning.b_frames,
+                        ..replay
+                    },
+                    tuning
+                );
+            }
+        }
+        // Manual recordings on NVIDIA and Intel still have them.
+        assert_eq!(H264Tuning::new(QualityProfile::Quality, 16, 60).b_frames, 2);
     }
 
     #[test]

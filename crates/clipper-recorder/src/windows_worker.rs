@@ -30,7 +30,9 @@ use crate::logic::{
 };
 use crate::recording_audio::{AudioPlan, AudioReporter, AudioTest, RecordingAudio};
 use crate::replay_session::{ReplaySession, WAKE_WAIT, encoder_failure};
-use crate::worker_common::{Completions, STOP_REPLAY_FIRST, update_replay_options};
+use crate::worker_common::{
+    Completions, STOP_REPLAY_FIRST, WAITING_FOR_GAME_HINT, update_replay_options,
+};
 use crate::{emit, log};
 
 const MAX_WAIT: Duration = Duration::from_millis(250);
@@ -708,7 +710,7 @@ impl Worker<'_> {
             }
             Err(ReplayError::NotReady) => {
                 let message = if replay.waiting_for_game() {
-                    "Nothing was recorded yet: Instant Replay is waiting for a game."
+                    WAITING_FOR_GAME_HINT
                 } else {
                     "The replay buffer is still filling; try again in a moment."
                 };

@@ -1248,8 +1248,8 @@ impl PacketEncoder {
         Self::create_inner(mf, d3d, config, labels, tuning, false)
     }
 
-    /// `per_vendor`: adapt `tuning` to each candidate encoder's vendor
-    /// ([`H264Tuning::for_vendor`]); off for explicit benchmark tunings.
+    /// `per_vendor`: adapt `tuning` to each candidate encoder's vendor and to
+    /// replay ([`H264Tuning::for_vendor`], [`H264Tuning::for_replay`]); off for explicit benchmark tunings.
     fn create_inner(
         mf: &MediaFoundation,
         d3d: &D3DContext,
@@ -1361,7 +1361,9 @@ impl PacketEncoder {
                     attributes,
                     &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
                 );
-                tuning.for_vendor(config.profile, vendor.as_deref())
+                tuning
+                    .for_vendor(config.profile, vendor.as_deref())
+                    .for_replay()
             } else {
                 *tuning
             };
@@ -1953,7 +1955,7 @@ mod tests {
         })
     }
 
-    fn check(run: &Run, seconds: u32, b_frames: bool) {
+    fn check(run: &Run, seconds: u32) {
         println!("encoder: {}", run.name);
         assert_eq!(run.early, 0, "packet returned before layout");
         assert_eq!(run.dropped, 0);
@@ -2008,9 +2010,7 @@ mod tests {
             assert!(avcc_tiles(&p.data));
         }
         println!("pts reordered (B-frames): {reordered}");
-        if !b_frames {
-            assert!(!reordered);
-        }
+        assert!(!reordered, "replay never uses B-frames");
         let expected = (seconds as f64 * 48_000.0 / 1024.0) as i64;
         assert!(
             (audio.len() as i64 - expected).abs() <= 3,
@@ -2064,7 +2064,7 @@ mod tests {
         let Some(run) = run(&env, QualityProfile::Performance, 3) else {
             return;
         };
-        check(&run, 3, false);
+        check(&run, 3);
     }
 
     #[test]
@@ -2073,7 +2073,7 @@ mod tests {
         let Some(run) = run(&env, QualityProfile::Quality, 3) else {
             return;
         };
-        check(&run, 3, true);
+        check(&run, 3);
     }
 
     #[test]

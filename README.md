@@ -36,7 +36,9 @@ Media Foundation hardware encoders on Windows, PipeWire and GStreamer (VA-API, N
 - **Instant replay:** a hybrid buffer keeps recent footage in RAM and spills older segments
   to a disk cache. Replay length 15, 30, 60, 120 or 300 seconds; the RAM budget and disk
   limit are configurable. Saving writes the buffered stream to an MP4 without re-encoding.
-  The buffer can start automatically with the app.
+  The buffer can start automatically with the app. By default it only records while a
+  full-screen or borderless game is in front; turn that off in Settings → Replay to clip the
+  desktop or games in a window.
 - **Manual recording** of the selected source to an MP4 file.
 - **Capture sources:** a monitor or a single window.
 - **Video:** H.264 at 1280×720, 1600×900, 1920×1080, 2560×1440 or 3840×2160 and 30, 60 or

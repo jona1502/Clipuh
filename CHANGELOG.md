@@ -15,6 +15,13 @@ process: [docs/versioning.md](docs/versioning.md).
 
 ### Changed
 
+- Instant Replay only records while a game is in the foreground by default, so clipuh does not
+  use the video encoder on the desktop. To clip the desktop or games in a window, turn off
+  "Only record while a game is in the foreground" in Settings > Replay. Settings files that
+  already contain a choice keep it.
+- Instant Replay with the Quality profile no longer uses B-frames on NVIDIA and Intel graphics
+  cards (Windows), so repeated frames of a static screen can skip the encoder as on AMD. Not
+  measured on that hardware yet. Manual recordings are unchanged.
 - Linux: the message shown without a hardware encoder says what AMD, Intel and NVIDIA need.
 
 ## [0.2.0-rc.2] - 2026-12-12
